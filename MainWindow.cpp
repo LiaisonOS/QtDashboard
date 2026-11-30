@@ -1645,6 +1645,23 @@ void MainWindow::applyRadio()
         QString target = "/opt/emcomm-tools/conf/radios.d/" + radioId + ".json";
         QFile::link(target, linkPath);
 
+        // Remember the choice on the persistence USB right away: the boot
+        // restore sets the active radio from active-radio.txt, so without
+        // this a reboot silently brings back whatever radio was last SAVED
+        // (e.g. an HT), and the rig comes up with no CAT/PTT.
+        QProcess detect;
+        detect.start(QStringLiteral("/opt/emcomm-tools/bin/et-persistence/et-persistence-detect"), QStringList());
+        if (detect.waitForFinished(3000)) {
+            const QString store = QString::fromUtf8(detect.readAllStandardOutput()).trimmed();
+            if (!store.isEmpty() && QDir(store).exists()) {
+                QFile f(store + "/active-radio.txt");
+                if (f.open(QIODevice::WriteOnly | QIODevice::Truncate | QIODevice::Text)) {
+                    f.write((radioId + ".json\n").toUtf8());
+                    f.close();
+                }
+            }
+        }
+
         // Is this a USB serial KISS TNC profile (e.g. TH-D72)? It has a
         // "kiss_usb" block and no CAT. Then we capture its adapter instead of
         // starting rigctld.
@@ -1671,8 +1688,13 @@ void MainWindow::applyRadio()
         // next mode start fails with a cryptic "Rig Control Error" from the
         // app (rigctld is still pinned to the previous radio's serial port).
         // sudoers already permits this command without password.
-        QProcess::startDetached("sudo",
-            {"systemctl", "restart", "rigctld"});
+        // First drop any USB-KISS claim left from a KISS radio used before
+        // (et-kiss-detect --clear, a no-op if there is none): otherwise a rig
+        // on the same kind of CP210x interface (DigiRig...) stays claimed as a
+        // TNC - no /dev/et-cat, no CAT/PTT. In order, in the background.
+        QProcess::startDetached("sh", {"-c",
+            "sudo /opt/emcomm-tools/sbin/et-kiss-detect --clear; "
+            "sudo systemctl restart rigctld"});
     }
 
     // Build config notes for dialog + document
