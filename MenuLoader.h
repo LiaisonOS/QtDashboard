@@ -24,20 +24,24 @@ class MenuLoader : public QObject
 public:
     enum class ItemType { Mode, Multi, Param, Toggle, Auto };
 
-    struct ModeRef {
-        QString id;
-        QString label;
-        QString labelTouch;
-        QString labelAbbr;     // 3-5 char strip-mode tag (optional)
-        QString stripIcon;     // single unicode glyph/emoji (optional)
-    };
-
     struct ParamOption {
         QString value;
         QString label;
         QString labelTouch;
         QString labelAbbr;
         QString stripIcon;
+    };
+
+    struct ModeRef {
+        QString id;
+        QString label;
+        QString labelTouch;
+        QString labelAbbr;     // 3-5 char strip-mode tag (optional)
+        QString stripIcon;     // single unicode glyph/emoji (optional)
+        // Optional per-sub-mode choice (e.g. Winlink Packet 1200/9600): the
+        // menu shows one entry per option; the start carries param_key=value.
+        QString paramKey;
+        QList<ParamOption> options;
     };
 
     struct Item {

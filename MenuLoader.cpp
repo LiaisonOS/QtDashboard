@@ -114,6 +114,12 @@ void MenuLoader::rewatchOverrides()
     const QString p = overridesPath();
     if (QFile::exists(p) && !m_watcher->files().contains(p))
         m_watcher->addPath(p);
+    // The system menu changes too (an update installs a new copy): watch it
+    // the same way, so a replaced file shows up without restarting the
+    // dashboard. Same fileChanged -> debounce -> doReload path.
+    const QString s = systemPath();
+    if (QFile::exists(s) && !m_watcher->files().contains(s))
+        m_watcher->addPath(s);
 }
 
 void MenuLoader::ensureOverridesTemplate()
@@ -376,6 +382,11 @@ MenuLoader::ModeRef MenuLoader::parseModeRef(const QJsonObject &o)
     m.labelTouch = o.value("label_touch").toString();
     m.labelAbbr  = o.value("label_abbr").toString();
     m.stripIcon  = o.value("strip_icon").toString();
+    m.paramKey   = o.value("param_key").toString();
+    for (const QJsonValue &v : o.value("options").toArray()) {
+        if (!v.isObject()) continue;
+        m.options.append(parseParamOption(v.toObject()));
+    }
     return m;
 }
 

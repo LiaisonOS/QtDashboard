@@ -669,6 +669,43 @@ void MainWindow::buildDesktopUI()
         cl->addWidget(modemWidget);
     };
 
+    // Auto row WITH a speed choice (YAAC, Mesh25): the expander shows the
+    // options, and the mode VARIANT is still resolved from the active radio
+    // at click time. The composite "id:value" start path carries the param
+    // (hardware-TNC variants ignore it — their speed lives in the radio).
+    auto addAutoParamMode = [&](QVBoxLayout *cl, const QString &label,
+                                const QMap<QString,QString> &map,
+                                const ModemList &opts) {
+        QPushButton *groupBtn = new QPushButton(label, sc);
+        for (const QString &mid : map.values()) {
+            if (m_activeMode == mid) groupBtn->setProperty("active", true);
+            m_modeButtons[mid] = groupBtn;
+        }
+        QWidget *ow = new QWidget(sc);
+        ow->setVisible(false);
+        QGridLayout *og = new QGridLayout(ow);
+        og->setContentsMargins(8, 2, 4, 6);
+        og->setSpacing(3);
+        int col = 0, row = 0;
+        for (const auto &o : opts) {
+            QPushButton *ob = new QPushButton(o.second, ow);
+            ob->setObjectName("modemBtn");
+            const QString key = o.first;
+            connect(ob, &QPushButton::clicked, this, [this, map, key, ow]() {
+                ow->setVisible(false);
+                const QString modeId = resolveAutoMode(map);
+                if (!modeId.isEmpty()) onModeButtonClicked(modeId + ":" + key);
+            });
+            og->addWidget(ob, row, col++);
+            if (col >= 3) { col = 0; row++; }
+        }
+        connect(groupBtn, &QPushButton::clicked, this, [ow]() {
+            ow->setVisible(!ow->isVisible());
+        });
+        cl->addWidget(groupBtn);
+        cl->addWidget(ow);
+    };
+
     // --- RECENT MODES ---
     {
         QLabel *recentTitle = new QLabel((m_language == "fr" ? "⭐ RÉCENTS" : "⭐ RECENT"), sc);
@@ -716,7 +753,16 @@ void MainWindow::buildDesktopUI()
             case MenuLoader::ItemType::Multi: {
                 ModeList ml;
                 for (const MenuLoader::ModeRef &m : it.modes) {
-                    ml.append({m.id, MenuLoader::labelFor(m.label, m.labelTouch, false)});
+                    const QString mlbl = MenuLoader::labelFor(m.label, m.labelTouch, false);
+                    if (!m.paramKey.isEmpty() && !m.options.isEmpty()) {
+                        // A sub-mode with a speed choice becomes one entry
+                        // per option; the composite id carries the param.
+                        for (const MenuLoader::ParamOption &o : m.options)
+                            ml.append({m.id + ":" + o.value,
+                                       mlbl + " " + MenuLoader::labelFor(o.label, o.labelTouch, false)});
+                    } else {
+                        ml.append({m.id, mlbl});
+                    }
                 }
                 addMultiMode(cl, label, ml);
                 break;
@@ -735,7 +781,14 @@ void MainWindow::buildDesktopUI()
                 break;
             }
             case MenuLoader::ItemType::Auto:
-                addAutoBtn(cl, label, it.autoMap);
+                if (!it.paramKey.isEmpty() && !it.options.isEmpty()) {
+                    ModemList opts;
+                    for (const MenuLoader::ParamOption &o : it.options)
+                        opts.append({o.value, MenuLoader::labelFor(o.label, o.labelTouch, false)});
+                    addAutoParamMode(cl, label, it.autoMap, opts);
+                } else {
+                    addAutoBtn(cl, label, it.autoMap);
+                }
                 break;
             }
         }
@@ -1291,7 +1344,15 @@ void MainWindow::buildTouchUI()
                 // Capture modes by value so the lambda owns its own copy
                 QList<QPair<QString,QString>> ml;
                 for (const MenuLoader::ModeRef &m : it.modes) {
-                    ml.append({m.id, MenuLoader::labelFor(m.label, m.labelTouch, true)});
+                    const QString mlbl = MenuLoader::labelFor(m.label, m.labelTouch, true);
+                    if (!m.paramKey.isEmpty() && !m.options.isEmpty()) {
+                        // One entry per speed option; composite id carries it.
+                        for (const MenuLoader::ParamOption &o : m.options)
+                            ml.append({m.id + ":" + o.value,
+                                       mlbl + " " + MenuLoader::labelFor(o.label, o.labelTouch, true)});
+                    } else {
+                        ml.append({m.id, mlbl});
+                    }
                 }
                 connect(btn, &QPushButton::clicked, this,
                         [this, pw, lbl, phl, modemBtnSS, ml, itemLabel]() {
@@ -1367,10 +1428,41 @@ void MainWindow::buildTouchUI()
                 btn->setStyleSheet(cardSS);
                 QMap<QString,QString> amap = it.autoMap;
                 for (const QString &mid : amap.values()) m_modeButtons[mid] = btn;
-                connect(btn, &QPushButton::clicked, this, [this, amap]() {
-                    const QString modeId = resolveAutoMode(amap);
-                    if (!modeId.isEmpty()) onModeButtonClicked(modeId);
-                });
+                if (!it.paramKey.isEmpty() && !it.options.isEmpty()) {
+                    // Auto row with a speed choice: picker shows the options,
+                    // the variant is still resolved from the active radio at
+                    // click (hardware-TNC variants ignore the param).
+                    ensurePicker();
+                    QList<QPair<QString,QString>> ol;
+                    for (const MenuLoader::ParamOption &o : it.options)
+                        ol.append({o.value, MenuLoader::labelFor(o.label, o.labelTouch, true)});
+                    connect(btn, &QPushButton::clicked, this,
+                            [this, pw, lbl, phl, modemBtnSS, ol, itemLabel, amap]() {
+                        bool open = pw->isVisible();
+                        QLayoutItem *qi; while ((qi=phl->takeAt(0))) { if(qi->widget()) qi->widget()->deleteLater(); delete qi; }
+                        pw->setVisible(!open);
+                        if (!open) {
+                            lbl->setText("— " + itemLabel + " —");
+                            for (const auto &o : ol) {
+                                QPushButton *mb = new QPushButton(o.second, pw);
+                                mb->setMinimumHeight(68); mb->setStyleSheet(modemBtnSS);
+                                QString k = o.first;
+                                connect(mb, &QPushButton::clicked, this, [this, amap, k, pw]() {
+                                    pw->setVisible(false);
+                                    const QString modeId = resolveAutoMode(amap);
+                                    if (!modeId.isEmpty()) onModeButtonClicked(modeId + ":" + k);
+                                });
+                                phl->addWidget(mb, 1);
+                            }
+                            phl->addStretch();
+                        }
+                    });
+                } else {
+                    connect(btn, &QPushButton::clicked, this, [this, amap]() {
+                        const QString modeId = resolveAutoMode(amap);
+                        if (!modeId.isEmpty()) onModeButtonClicked(modeId);
+                    });
+                }
                 row->addWidget(btn, 1);
                 break;
             }
