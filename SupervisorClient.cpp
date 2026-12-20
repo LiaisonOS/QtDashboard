@@ -6,6 +6,7 @@
 
 #include "SupervisorClient.h"
 #include <QJsonDocument>
+#include <QElapsedTimer>
 #include <QProcessEnvironment>
 #include <QDir>
 #include <unistd.h>
@@ -49,6 +50,104 @@ void SupervisorClient::startMode(const QString &modeId, const QJsonObject &param
     cmd["mode"] = modeId;
     if (!params.isEmpty())
         cmd["params"] = params;
+    sendCommand(cmd);
+}
+
+QJsonObject SupervisorClient::resolveRigSync(const QString &modeId, int timeoutMs,
+                                             const QString &cmdName,
+                                             const QString &modem)
+{
+    // A dedicated throwaway connection so we don't race the main socket's
+    // async reads. The supervisor accepts multiple connections.
+    QLocalSocket s;
+    s.connectToServer(m_socketPath);
+    if (!s.waitForConnected(timeoutMs))
+        return QJsonObject();
+
+    QJsonObject cmd;
+    cmd["cmd"]  = cmdName;
+    cmd["mode"] = modeId;
+    if (!modem.isEmpty()) cmd["modem"] = modem;
+    s.write(QJsonDocument(cmd).toJson(QJsonDocument::Compact) + "\n");
+    s.flush();
+
+    QElapsedTimer timer;
+    timer.start();
+    QByteArray buf;
+    while (timer.elapsed() < timeoutMs) {
+        if (!s.waitForReadyRead(qMax(1, timeoutMs - int(timer.elapsed()))))
+            break;
+        buf += s.readAll();
+        while (buf.contains('\n')) {
+            int idx = buf.indexOf('\n');
+            QByteArray line = buf.left(idx).trimmed();
+            buf = buf.mid(idx + 1);
+            if (line.isEmpty())
+                continue;
+            QJsonObject obj = QJsonDocument::fromJson(line).object();
+            if (obj.contains("resolve")) {   // ours (ignore any status push)
+                s.disconnectFromServer();
+                return obj.value("resolve").toObject();
+            }
+        }
+    }
+    return QJsonObject();
+}
+
+QJsonObject SupervisorClient::poolStatusSync(int timeoutMs)
+{
+    QLocalSocket s;
+    s.connectToServer(m_socketPath);
+    if (!s.waitForConnected(timeoutMs))
+        return QJsonObject();
+
+    QJsonObject cmd;
+    cmd["cmd"] = "pool-status";
+    s.write(QJsonDocument(cmd).toJson(QJsonDocument::Compact) + "\n");
+    s.flush();
+
+    QElapsedTimer timer;
+    timer.start();
+    QByteArray buf;
+    while (timer.elapsed() < timeoutMs) {
+        if (!s.waitForReadyRead(qMax(1, timeoutMs - int(timer.elapsed()))))
+            break;
+        buf += s.readAll();
+        while (buf.contains('\n')) {
+            int idx = buf.indexOf('\n');
+            QByteArray line = buf.left(idx).trimmed();
+            buf = buf.mid(idx + 1);
+            if (line.isEmpty())
+                continue;
+            QJsonObject obj = QJsonDocument::fromJson(line).object();
+            if (obj.contains("pool")) {       // ours (ignore any status push)
+                s.disconnectFromServer();
+                return obj.value("pool").toObject();
+            }
+        }
+    }
+    return QJsonObject();
+}
+
+void SupervisorClient::startPool(const QString &mode, const QString &rigId,
+                                 const QString &modem)
+{
+    // Dispatch a mode onto a rig via the multi-rig pool engine. Fire-and-forget:
+    // the supervisor spawns the rig's rigctld + chain and releases on app-close.
+    QJsonObject cmd;
+    cmd["cmd"] = "start-pool";
+    cmd["mode"] = mode;
+    cmd["rig"]  = rigId;
+    if (!modem.isEmpty()) cmd["modem"] = modem;
+    sendCommand(cmd);
+}
+
+void SupervisorClient::stopPool(const QString &rigId)
+{
+    // Release one pooled rig (kills its mode's processes, frees the rig).
+    QJsonObject cmd;
+    cmd["cmd"] = "stop-pool";
+    cmd["rig"] = rigId;
     sendCommand(cmd);
 }
 

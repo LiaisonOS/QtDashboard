@@ -30,6 +30,10 @@
 #include <QDebug>
 #include <QFileInfo>
 #include <QMessageBox>
+#include <QInputDialog>
+#include <QFont>
+#include <QRegularExpression>
+#include <QJsonArray>
 #include <QScroller>
 
 #include <memory>
@@ -63,6 +67,14 @@ MainWindow::MainWindow(QWidget *parent)
             this, &MainWindow::onTouchModeChanged);
     connect(m_userConfig, &UserConfig::configChanged,
             this, &MainWindow::refreshOperator);
+    // theme change (Theme Selector wrote user.json "theme") → live re-tint
+    connect(m_userConfig, &UserConfig::configChanged, this, [this]() {
+        const QString t = m_userConfig->theme().toLower();
+        if (t != m_appliedTheme && !(t.isEmpty() && m_appliedTheme == "olive")) {
+            applyStyleSheet();
+            rebuildCurrentUI();   // re-run the inline (themed) styles for the new accent
+        }
+    });
     connect(m_userConfig, &UserConfig::configChanged,
             this, &MainWindow::refreshRecentModes);
     // tracking() change → GPS label needs to flip between green/yellow
@@ -119,11 +131,96 @@ MainWindow::~MainWindow()
 
 void MainWindow::applyStyleSheet()
 {
-    setStyleSheet(
-        "QMainWindow, QWidget { background-color: #1a1a1a; color: #e0e0e0; }"
+    // Load the per-theme dashboard .qss (user override dir first, then the
+    // system dir); fall back to the built-in olive scheme if none is found.
+    // Re-called on user.json change so picking a theme in the Theme Selector
+    // re-tints the UI live.
+    QString theme = (m_userConfig && !m_userConfig->theme().isEmpty())
+                        ? m_userConfig->theme().toLower() : QString("olive");
+    QString qss;
+    const QStringList dirs{ QDir::homePath() + "/.config/liaisonos/themes",
+                            QStringLiteral("/opt/liaisonos/conf/themes") };
+    for (const QString &d : dirs) {
+        QFile f(d + "/dashboard-" + theme + ".qss");
+        if (f.open(QIODevice::ReadOnly)) { qss = QString::fromUtf8(f.readAll()); f.close(); }
+        if (!qss.trimmed().isEmpty()) break;
+    }
+    if (qss.trimmed().isEmpty()) qss = builtinStyleSheet();
+    // Pull the accent shades from the header marker so themed() can recolor the
+    // inline-styled parts (strip / touch / bottom bar / automation toggle).
+    m_accent = "#b9ce34"; m_accentBg = "#2a3310"; m_accentMid = "#56691a";
+    QRegularExpression rx(
+        "accent=(#[0-9a-fA-F]{6})\\s+bg=(#[0-9a-fA-F]{6})\\s+mid=(#[0-9a-fA-F]{6})");
+    const auto mt = rx.match(qss);
+    if (mt.hasMatch()) {
+        m_accent = mt.captured(1); m_accentBg = mt.captured(2); m_accentMid = mt.captured(3);
+    }
+    setStyleSheet(qss);
+    m_appliedTheme = theme;
+}
+
+QString MainWindow::themed(QString css) const
+{
+    // Inline styles are authored in the OLIVE palette — a whole family of
+    // green shades, not one accent. Map that family onto the active theme's
+    // three shades (accent / mid / dark-bg). Olive is the source palette, so
+    // when it's active this is the identity: the olive look stays pixel-exact.
+    if (m_accent.compare("#b9ce34", Qt::CaseInsensitive) == 0)
+        return css;
+    // bright accent
+    css.replace("#cfe07a", m_accent);
+    css.replace("#b9ce34", m_accent);
+    // mid tier (borders, buttons, mid fills)
+    css.replace("#727e40", m_accentMid);
+    css.replace("#56691a", m_accentMid);
+    css.replace("#4e5e1c", m_accentMid);
+    css.replace("#404e18", m_accentMid);
+    css.replace("#2d5a2d", m_accentMid);
+    css.replace("#1a4a1a", m_accentMid);
+    css.replace("#3a4a16", m_accentMid);
+    // dark-bg tier (panel / card / active-row backgrounds)
+    css.replace("#2a3310", m_accentBg);
+    css.replace("#2f3a14", m_accentBg);
+    css.replace("#1e3a1e", m_accentBg);
+    css.replace("#1a3a2a", m_accentBg);
+    css.replace("#1e2a1e", m_accentBg);
+    css.replace("#161f16", m_accentBg);
+    css.replace("#0d1f0d", m_accentBg);
+    return css;
+}
+
+void MainWindow::rebuildCurrentUI()
+{
+    if (m_userConfig->touchMode())  buildTouchUI();
+    else if (m_stripMode)           buildStripUI();
+    else                            buildDesktopUI();
+    reThemeInlineStyles();
+}
+
+void MainWindow::reThemeInlineStyles()
+{
+    // The app-level .qss handles objectName-selected widgets; this re-colors
+    // the per-widget INLINE styles (strip / touch / bottom bar / automation)
+    // authored in the olive palette. Run themed() on every widget's inline
+    // sheet and keep the result only when it actually changed — idempotent,
+    // and no hand-kept hex list to fall out of date. Olive theme = no-op
+    // (themed() short-circuits). Dynamic refresh-set styles also wrap themed().
+    const QList<QWidget*> all = findChildren<QWidget*>();
+    for (QWidget *w : all) {
+        const QString ss = w->styleSheet();
+        if (ss.isEmpty()) continue;
+        const QString t = themed(ss);
+        if (t != ss) w->setStyleSheet(t);
+    }
+}
+
+QString MainWindow::builtinStyleSheet()
+{
+    return QString(
+        "QMainWindow, QWidget { background-color: #000000; color: #e0e0e0; }"
 
         "QPushButton {"
-        "  background-color: #1a1a1a; color: #ffffff;"
+        "  background-color: #000000; color: #ffffff;"
         "  border: 1px solid #404040; border-radius: 4px;"
         "  padding: 9px 14px; font-size: 15px; text-align: left;"
         "}"
@@ -131,54 +228,53 @@ void MainWindow::applyStyleSheet()
         "QPushButton:pressed { background-color: #484848; }"
 
         "QPushButton[active=\"true\"] {"
-        "  background-color: #1a3a1a; color: #4ade80;"
-        "  border: 1px solid #4ade80;"
+        "  background-color: #2a3310; color: #b9ce34;"
+        "  border: 1px solid #b9ce34;"
         "}"
 
         "QPushButton#stopBtn {"
-        "  background-color: #7a1a1a; color: #ffffff;"
-        "  border: 1px solid #cc0000; border-radius: 4px;"
-        "  padding: 7px 14px; text-align: center;"
+        "  background-color: transparent; color: #e53935;"
+        "  border: none; padding: 2px; text-align: center; font-size: 15px;"
         "}"
-        "QPushButton#stopBtn:hover   { background-color: #8a2020; }"
-        "QPushButton#stopBtn:pressed { background-color: #aa2020; }"
+        "QPushButton#stopBtn:hover   { color: #ff5555; }"
+        "QPushButton#stopBtn:pressed { color: #ff8080; }"
 
         "QPushButton#utilBtn {"
-        "  background-color: #252525; color: #9e9e9e;"
+        "  background-color: #000000; color: #9e9e9e;"
         "  border: 1px solid #404040; border-radius: 4px;"
         "  padding: 5px 11px; font-size: 14px; text-align: center;"
         "}"
         "QPushButton#utilBtn:hover   { background-color: #333333; color: #e0e0e0; }"
-        "QPushButton#utilBtn:checked { background-color: #2E7D32; color: #ffffff; border: 1px solid #4ade80; }"
+        "QPushButton#utilBtn:checked { background-color: #56691a; color: #ffffff; border: 1px solid #b9ce34; }"
 
         "QPushButton#sectionHeader {"
-        "  background-color: #252525; color: #b0b0b0;"
+        "  background-color: #000000; color: #b0b0b0;"
         "  border: none; border-bottom: 1px solid #333333;"
         "  border-radius: 0px; padding: 7px 10px;"
         "  font-size: 14px; font-weight: bold; text-align: left;"
         "}"
         "QPushButton#sectionHeader:hover { background-color: #2d2d2d; }"
 
-        "QWidget#clickableSection { background-color: #202020; border: 1px solid #333333; border-radius: 4px; }"
+        "QWidget#clickableSection { background-color: #000000; border: 1px solid #333333; border-radius: 4px; }"
 
         "QPushButton#modemBtn {"
-        "  background-color: #1a1a1a; color: #9e9e9e;"
+        "  background-color: #000000; color: #9e9e9e;"
         "  border: 1px solid #353535; border-radius: 4px;"
         "  padding: 6px 9px; font-size: 14px; text-align: center;"
         "}"
         "QPushButton#modemBtn:hover   { background-color: #2d2d2d; color: #e0e0e0; }"
-        "QPushButton#modemBtn:pressed { background-color: #1a3a1a; color: #4ade80; }"
+        "QPushButton#modemBtn:pressed { background-color: #2a3310; color: #b9ce34; }"
 
-        "QLabel#clockLabel      { font-size: 13px; font-weight: bold; color: #ffa500; font-family: monospace; }"
+        "QLabel#clockLabel      { font-size: 13px; font-weight: bold; color: #b9ce34; font-family: monospace; }"
         "QLabel#sectionTitle    { font-size: 13px; font-weight: bold; color: #888888; }"
         "QLabel#infoLabel       { font-size: 14px; color: #9e9e9e; }"
-        "QLabel#callsignLabel   { font-size: 18px; font-weight: bold; color: #ffa500; }"
+        "QLabel#callsignLabel   { font-size: 18px; font-weight: bold; color: #b9ce34; }"
         "QLabel#gridLabel       { font-size: 15px; color: #9e9e9e; }"
-        "QLabel#activeModeLabel { font-size: 15px; color: #4ade80; }"
+        "QLabel#activeModeLabel { font-size: 15px; color: #b9ce34; }"
         "QLabel#gpsLabel        { font-size: 14px; }"
 
         "QScrollArea { border: none; }"
-        "QScrollBar:vertical { width: 4px; background: #1a1a1a; }"
+        "QScrollBar:vertical { width: 4px; background: #000000; }"
         "QScrollBar::handle:vertical { background: #404040; border-radius: 2px; min-height: 20px; }"
         "QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical { height: 0px; }"
 
@@ -224,6 +320,7 @@ void MainWindow::clearUI()
     m_recentStripLayout = nullptr;
     m_operatorEditor    = nullptr;
     m_ifaceEditor     = nullptr;
+    m_ifaceSection    = nullptr;
     m_radioCombo      = nullptr;
     m_radioNotesLabel = nullptr;
     m_editCallsign    = nullptr;
@@ -245,7 +342,7 @@ void MainWindow::clearUI()
 void MainWindow::buildDesktopUI()
 {
     clearUI();
-    setWindowOpacity(1.0);
+    setWindowOpacity(0.92);
     setWindowFlags(Qt::Window | Qt::FramelessWindowHint);
 
     QWidget *central = centralWidget();
@@ -359,7 +456,7 @@ void MainWindow::buildDesktopUI()
             el->addWidget(field);
         };
 
-        addField("Callsign",         m_editCallsign, "e.g. VA2OPS");
+        buildCallsignRow(el, false);
         addField("Grid Square",      m_editGrid,     "e.g. FN35fl");
         addField("Latitude",         m_editLat,      "e.g. 45.5017 (optional, overrides grid)");
         addField("Longitude",        m_editLon,      "e.g. -73.5673 (optional)");
@@ -378,7 +475,7 @@ void MainWindow::buildDesktopUI()
         QHBoxLayout *btnRow = new QHBoxLayout();
         QPushButton *saveBtn   = new QPushButton("Save",   m_operatorEditor);
         QPushButton *cancelBtn = new QPushButton("Cancel", m_operatorEditor);
-        saveBtn->setStyleSheet("background: #2E7D32; color: #fff; border-radius: 3px; padding: 5px;");
+        saveBtn->setStyleSheet("background: #56691a; color: #fff; border-radius: 3px; padding: 5px;");
         cancelBtn->setStyleSheet("background: #444; color: #e0e0e0; border-radius: 3px; padding: 5px;");
         btnRow->addWidget(saveBtn);
         btnRow->addWidget(cancelBtn);
@@ -397,9 +494,7 @@ void MainWindow::buildDesktopUI()
     {
         QWidget *section = new QWidget(central);
         section->setObjectName("clickableSection");
-        section->setCursor(Qt::PointingHandCursor);
-        section->setProperty("action", "iface-edit");
-        section->installEventFilter(this);
+        m_ifaceSection = section;          // hidden when it has nothing to show
         QVBoxLayout *vl = new QVBoxLayout(section);
         vl->setContentsMargins(6, 4, 6, 4);
         vl->setSpacing(2);
@@ -408,30 +503,9 @@ void MainWindow::buildDesktopUI()
         QLabel *title = new QLabel("INTERFACES", section);
         title->setObjectName("sectionTitle");
         title->setStyleSheet("color: #ffffff; font-size: 13px; font-weight: bold;");
-        QLabel *arrow = new QLabel("  ✎", section);
-        arrow->setObjectName("sectionTitle");
         hdr->addWidget(title);
         hdr->addStretch();
-        hdr->addWidget(arrow);
         vl->addLayout(hdr);
-
-        QHBoxLayout *row1 = new QHBoxLayout();
-        m_radioLabel = new QLabel("Radio: —", section);
-        m_radioLabel->setObjectName("infoLabel");
-        row1->addWidget(m_radioLabel);
-        row1->addStretch();
-        vl->addLayout(row1);
-
-        QHBoxLayout *row2 = new QHBoxLayout();
-        m_catLabel = new QLabel("CAT: —", section);
-        m_catLabel->setObjectName("infoLabel");
-        m_audioLabel = new QLabel("Audio: —", section);
-        m_audioLabel->setObjectName("infoLabel");
-        row2->addWidget(m_catLabel);
-        row2->addSpacing(10);
-        row2->addWidget(m_audioLabel);
-        row2->addStretch();
-        vl->addLayout(row2);
 
         m_tncLabel = new QLabel("", section);
         m_tncLabel->setObjectName("infoLabel");
@@ -462,7 +536,7 @@ void MainWindow::buildDesktopUI()
         QHBoxLayout *btnRow = new QHBoxLayout();
         QPushButton *applyBtn  = new QPushButton("Apply",  m_ifaceEditor);
         QPushButton *cancelBtn = new QPushButton("Cancel", m_ifaceEditor);
-        applyBtn->setStyleSheet("background: #2E7D32; color: #fff; border-radius: 3px; padding: 5px;");
+        applyBtn->setStyleSheet("background: #56691a; color: #fff; border-radius: 3px; padding: 5px;");
         cancelBtn->setStyleSheet("background: #444; color: #e0e0e0; border-radius: 3px; padding: 5px;");
         btnRow->addWidget(applyBtn);
         btnRow->addWidget(cancelBtn);
@@ -487,14 +561,16 @@ void MainWindow::buildDesktopUI()
         m_activeModeLabel->setObjectName("activeModeLabel");
         m_activeModeLabel->setVisible(false);
         if (!m_activeMode.isEmpty()) {
-            m_activeModeLabel->setText("● " + (m_activeModeName.isEmpty() ? m_activeMode : m_activeModeName));
+            m_activeModeLabel->setText("● " + (m_activeModeName.isEmpty() ? m_activeMode : m_activeModeName)
+                                       + (m_activeRigModel.isEmpty() ? QString() : " - " + m_activeRigModel));
             m_activeModeLabel->setVisible(true);
         }
         row->addWidget(m_activeModeLabel, 1);
 
-        m_stopBtn = new QPushButton("STOP", central);
+        m_stopBtn = new QPushButton("■", central);
         m_stopBtn->setObjectName("stopBtn");
-        m_stopBtn->setMinimumWidth(54);
+        m_stopBtn->setToolTip(tr("Stop"));
+        m_stopBtn->setMinimumWidth(24);
         m_stopBtn->setVisible(!m_activeMode.isEmpty());
         connect(m_stopBtn, &QPushButton::clicked, this, &MainWindow::onStopClicked);
         row->addWidget(m_stopBtn);
@@ -648,7 +724,9 @@ void MainWindow::buildDesktopUI()
             mb->setObjectName("modemBtn");
             connect(mb, &QPushButton::clicked, this, [this, modeId, key, mlbl, label, modemWidget]() {
                 modemWidget->setVisible(false);
+                if (tryStartPool(modeId, key)) return;   // multi-rig: modem drives band+chain
                 if (!canStartNewMode()) return;
+                if (!resolveAndSelectRig(modeId)) return;
                 QJsonObject params;
                 params["modem"] = key;
                 m_supervisor->startMode(modeId, params);
@@ -720,9 +798,9 @@ void MainWindow::buildDesktopUI()
         m_recentToast->setAlignment(Qt::AlignCenter);
         m_recentToast->setWordWrap(true);
         m_recentToast->setStyleSheet(
-            "background: rgba(255,165,0,0.15);"
-            "color: #ffa500;"
-            "border: 1px solid rgba(255,165,0,0.4);"
+            "background: rgba(185,206,52,0.15);"
+            "color: #b9ce34;"
+            "border: 1px solid rgba(185,206,52,0.4);"
             "border-radius: 4px;"
             "padding: 5px 10px;"
             "font-size: 11px;"
@@ -804,13 +882,13 @@ void MainWindow::buildDesktopUI()
     // to ship without Strip mode (the version label disappears with it).
     {
         QString ver;
-        QFile mf("/opt/emcomm-tools/manifest.json");
+        QFile mf("/opt/liaisonos/manifest.json");
         if (mf.open(QFile::ReadOnly)) {
             QJsonDocument doc = QJsonDocument::fromJson(mf.readAll());
             ver = doc.object().value("version").toString();
         }
         if (ver.isEmpty()) {
-            QFile vf("/opt/emcomm-tools/version.txt");
+            QFile vf("/opt/liaisonos/version.txt");
             if (vf.open(QFile::ReadOnly))
                 ver = QString::fromUtf8(vf.readAll()).trimmed();
         }
@@ -819,9 +897,9 @@ void MainWindow::buildDesktopUI()
         bottomBar->setFixedHeight(28);
         bottomBar->setCursor(Qt::PointingHandCursor);
         bottomBar->setStyleSheet(
-            "QPushButton { background: #1a3a2a; color: #7de8b0; border: 1px solid #2a5a3a;"
+            "QPushButton { background: #1a3a2a; color: #cfe07a; border: 1px solid #404e18;"
             "  border-radius: 4px; text-align: left; padding: 0; }"
-            "QPushButton:hover { background: #1f4432; }"
+            "QPushButton:hover { background: #2f3a14; }"
         );
         bottomBar->setToolTip("Collapse to strip mode");
 
@@ -831,7 +909,7 @@ void MainWindow::buildDesktopUI()
 
         QLabel *stripLbl = new QLabel("⮕ STRIP", bottomBar);
         stripLbl->setStyleSheet(
-            "color: #7de8b0; font-size: 11px; font-weight: bold; background: transparent; border: none;"
+            "color: #cfe07a; font-size: 11px; font-weight: bold; background: transparent; border: none;"
         );
         stripLbl->setAttribute(Qt::WA_TransparentForMouseEvents);
         bl->addWidget(stripLbl);
@@ -841,7 +919,7 @@ void MainWindow::buildDesktopUI()
         if (!ver.isEmpty()) {
             QLabel *verLbl = new QLabel("LiaisonOS v" + ver, bottomBar);
             verLbl->setStyleSheet(
-                "color: #5a8a6a; font-size: 10px; background: transparent; border: none;"
+                "color: #727e40; font-size: 10px; background: transparent; border: none;"
             );
             verLbl->setAttribute(Qt::WA_TransparentForMouseEvents);
             bl->addWidget(verLbl);
@@ -856,6 +934,7 @@ void MainWindow::buildDesktopUI()
     setFixedSize(380, geo.height());
     move(geo.right() - 380 + 1, geo.top());
     show();
+    reThemeInlineStyles();
 }
 
 // ---------------------------------------------------------------------------
@@ -865,7 +944,7 @@ void MainWindow::buildDesktopUI()
 void MainWindow::buildTouchUI()
 {
     clearUI();
-    setWindowOpacity(1.0);
+    setWindowOpacity(0.92);
     setWindowFlags(Qt::Window | Qt::FramelessWindowHint);
 
     // Fill available screen (respects XFCE panel), stay below other apps
@@ -890,7 +969,7 @@ void MainWindow::buildTouchUI()
     tb->setSpacing(12);
 
     m_clockLabel = new QLabel("UTC --:--:--", topBar);
-    m_clockLabel->setStyleSheet("font-size: 26px; font-weight: bold; color: #ffa500; font-family: monospace;");
+    m_clockLabel->setStyleSheet("font-size: 26px; font-weight: bold; color: #b9ce34; font-family: monospace;");
     updateClock();
     tb->addWidget(m_clockLabel);
 
@@ -900,7 +979,7 @@ void MainWindow::buildTouchUI()
         "QPushButton { background: #2d2d2d; color: #e0e0e0; border: 1px solid #404040;"
         "  border-radius: 6px; font-size: 15px; padding: 0 14px; }"
         "QPushButton:pressed { background: #444; }"
-        "QPushButton:checked { background: #1a3a1a; color: #4ade80; border-color: #4ade80; }";
+        "QPushButton:checked { background: #2a3310; color: #b9ce34; border-color: #b9ce34; }";
 
     QPushButton *syncBtn = new QPushButton("Sync", topBar);
     syncBtn->setFixedHeight(48);
@@ -954,7 +1033,7 @@ void MainWindow::buildTouchUI()
 
     m_activeModeLabel = new QLabel("", modeBar);
     m_activeModeLabel->setObjectName("activeModeLabel");
-    m_activeModeLabel->setStyleSheet("font-size: 16px; font-weight: bold; color: #4ade80;");
+    m_activeModeLabel->setStyleSheet("font-size: 16px; font-weight: bold; color: #b9ce34;");
     mb->addWidget(m_activeModeLabel, 1);
 
     m_processBox = new QWidget(modeBar);
@@ -963,10 +1042,11 @@ void MainWindow::buildTouchUI()
     pb->setSpacing(8);
     mb->addWidget(m_processBox);
 
-    m_stopBtn = new QPushButton("■ STOP", modeBar);
+    m_stopBtn = new QPushButton("■", modeBar);
     m_stopBtn->setObjectName("stopBtn");
-    m_stopBtn->setFixedHeight(40);
-    m_stopBtn->setMinimumWidth(90);
+    m_stopBtn->setToolTip(tr("Stop"));
+    m_stopBtn->setFixedHeight(24);
+    m_stopBtn->setMinimumWidth(25);
     connect(m_stopBtn, &QPushButton::clicked, this, &MainWindow::onStopClicked);
     mb->addWidget(m_stopBtn);
 
@@ -987,7 +1067,7 @@ void MainWindow::buildTouchUI()
     QScroller::grabGesture(scroll->viewport(), QScroller::LeftMouseButtonGesture);
 
     QWidget *sc = new QWidget();
-    sc->setStyleSheet("background-color: #1a1a1a;");
+    sc->setStyleSheet("background-color: #000000;");
     QVBoxLayout *sl = new QVBoxLayout(sc);
     sl->setContentsMargins(12, 12, 12, 12);
     sl->setSpacing(8);
@@ -998,16 +1078,16 @@ void MainWindow::buildTouchUI()
 
     // Stylesheets
     const QString cardSS =
-        "QPushButton { background-color: #252525; color: #e0e0e0;"
+        "QPushButton { background-color: #000000; color: #e0e0e0;"
         "  border: 1px solid #3a3a3a; border-radius: 10px;"
         "  font-size: 14px; font-weight: bold; }"
-        "QPushButton:pressed { background-color: #1a3a1a; color: #4ade80; border-color: #4ade80; }"
-        "QPushButton[active=\"true\"] { background-color: #1a3a1a; color: #4ade80; border: 1px solid #4ade80; }";
+        "QPushButton:pressed { background-color: #2a3310; color: #b9ce34; border-color: #b9ce34; }"
+        "QPushButton[active=\"true\"] { background-color: #2a3310; color: #b9ce34; border: 1px solid #b9ce34; }";
 
     const QString modemBtnSS =
-        "QPushButton { background-color: #1e2a1e; color: #7ec87e;"
-        "  border: 1px solid #2a4a2a; border-radius: 10px; font-size: 15px; font-weight: bold; }"
-        "QPushButton:pressed { background-color: #2a4a2a; color: #4ade80; border-color: #4ade80; }";
+        "QPushButton { background-color: #1e2a1e; color: #b2c84e;"
+        "  border: 1px solid #3a4a16; border-radius: 10px; font-size: 15px; font-weight: bold; }"
+        "QPushButton:pressed { background-color: #3a4a16; color: #b9ce34; border-color: #b9ce34; }";
 
     // makeRow — creates a QWidget row inside a section, returns its QHBoxLayout
     auto makeRow = [](QVBoxLayout *sectionVL, QWidget *parent) -> QHBoxLayout* {
@@ -1028,7 +1108,7 @@ void MainWindow::buildTouchUI()
         vl->setSpacing(6);
         QLabel *titleLbl = new QLabel(pw);
         titleLbl->setAlignment(Qt::AlignCenter);
-        titleLbl->setStyleSheet("color: #aaffaa; font-size: 13px; font-weight: bold; background: transparent;");
+        titleLbl->setStyleSheet("color: #d8ee82; font-size: 13px; font-weight: bold; background: transparent;");
         vl->addWidget(titleLbl);
         QWidget *btnRow = new QWidget(pw);
         QHBoxLayout *hl = new QHBoxLayout(btnRow);
@@ -1119,7 +1199,7 @@ void MainWindow::buildTouchUI()
 
         QHBoxLayout *opInfo = new QHBoxLayout();
         m_callsignLabel = new QLabel(m_userConfig->callsign(), opSection);
-        m_callsignLabel->setStyleSheet("font-size: 15px; font-weight: bold; color: #ffa500;");
+        m_callsignLabel->setStyleSheet("font-size: 15px; font-weight: bold; color: #b9ce34;");
         QLabel *opSep = new QLabel(" — ", opSection);
         opSep->setStyleSheet("color: #444; font-size: 14px;");
         QString opGs = m_userConfig->gridSquare();
@@ -1135,9 +1215,7 @@ void MainWindow::buildTouchUI()
         // INTERFACES card
         QWidget *ifSection = new QWidget(headerRow);
         ifSection->setStyleSheet(cardHdrSS);
-        ifSection->setCursor(Qt::PointingHandCursor);
-        ifSection->installEventFilter(this);
-        ifSection->setProperty("action", "iface-edit");
+        m_ifaceSection = ifSection;        // hidden when it has nothing to show
         QVBoxLayout *ifVL = new QVBoxLayout(ifSection);
         ifVL->setContentsMargins(14, 10, 14, 10);
         ifVL->setSpacing(3);
@@ -1145,30 +1223,12 @@ void MainWindow::buildTouchUI()
         QHBoxLayout *ifHdr = new QHBoxLayout();
         QLabel *ifTitle = new QLabel("INTERFACES", ifSection);
         ifTitle->setStyleSheet("color: #ffffff; font-size: 14px; font-weight: bold;");
-        QLabel *ifPen = new QLabel("✎", ifSection);
-        ifPen->setStyleSheet("color: #666; font-size: 16px;");
         ifHdr->addWidget(ifTitle);
         ifHdr->addStretch();
-        ifHdr->addWidget(ifPen);
         ifVL->addLayout(ifHdr);
 
-        m_radioLabel = new QLabel("Radio: —", ifSection);
-        m_radioLabel->setStyleSheet("font-size: 13px; color: #9e9e9e;");
-        ifVL->addWidget(m_radioLabel);
-
-        QHBoxLayout *ifRow2 = new QHBoxLayout();
-        m_catLabel   = new QLabel("CAT: —", ifSection);
-        m_audioLabel = new QLabel("Audio: —", ifSection);
-        m_catLabel->setStyleSheet("font-size: 12px; color: #666;");
-        m_audioLabel->setStyleSheet("font-size: 12px; color: #666;");
-        ifRow2->addWidget(m_catLabel);
-        ifRow2->addSpacing(10);
-        ifRow2->addWidget(m_audioLabel);
-        ifRow2->addStretch();
-        ifVL->addLayout(ifRow2);
-
         m_tncLabel = new QLabel("", ifSection);
-        m_tncLabel->setStyleSheet("font-size: 12px; color: #4ade80;");
+        m_tncLabel->setStyleSheet("font-size: 12px; color: #b9ce34;");
         m_tncLabel->setVisible(false);
         ifVL->addWidget(m_tncLabel);
 
@@ -1197,7 +1257,7 @@ void MainWindow::buildTouchUI()
             oel->addWidget(field);
         };
 
-        addTouchField("Callsign",         m_editCallsign, "e.g. VA2OPS");
+        buildCallsignRow(oel, true);
         addTouchField("Grid Square",      m_editGrid,     "e.g. FN35fl");
         addTouchField("Latitude",         m_editLat,      "e.g. 45.5017 (optional)");
         addTouchField("Longitude",        m_editLon,      "e.g. -73.5673 (optional)");
@@ -1219,7 +1279,7 @@ void MainWindow::buildTouchUI()
         QPushButton *opCancel = new QPushButton("Cancel", m_operatorEditor);
         opSave->setMinimumHeight(52);
         opCancel->setMinimumHeight(52);
-        opSave->setStyleSheet("background: #2E7D32; color: #fff; border-radius: 6px; font-size: 16px; font-weight: bold;");
+        opSave->setStyleSheet("background: #56691a; color: #fff; border-radius: 6px; font-size: 16px; font-weight: bold;");
         opCancel->setStyleSheet("background: #444; color: #e0e0e0; border-radius: 6px; font-size: 16px;");
         opBtnRow->addWidget(opSave);
         opBtnRow->addWidget(opCancel);
@@ -1251,7 +1311,7 @@ void MainWindow::buildTouchUI()
         QPushButton *ifCancel = new QPushButton("Cancel", m_ifaceEditor);
         ifApply->setMinimumHeight(52);
         ifCancel->setMinimumHeight(52);
-        ifApply->setStyleSheet("background: #2E7D32; color: #fff; border-radius: 6px; font-size: 16px; font-weight: bold;");
+        ifApply->setStyleSheet("background: #56691a; color: #fff; border-radius: 6px; font-size: 16px; font-weight: bold;");
         ifCancel->setStyleSheet("background: #444; color: #e0e0e0; border-radius: 6px; font-size: 16px;");
         ifBtnRow->addWidget(ifApply);
         ifBtnRow->addWidget(ifCancel);
@@ -1284,9 +1344,9 @@ void MainWindow::buildTouchUI()
         m_recentToastTouch->setAlignment(Qt::AlignCenter);
         m_recentToastTouch->setWordWrap(true);
         m_recentToastTouch->setStyleSheet(
-            "background: rgba(255,165,0,0.15);"
-            "color: #ffa500;"
-            "border: 1px solid rgba(255,165,0,0.4);"
+            "background: rgba(185,206,52,0.15);"
+            "color: #b9ce34;"
+            "border: 1px solid rgba(185,206,52,0.4);"
             "border-radius: 4px;"
             "padding: 8px 12px;"
             "font-size: 14px;"
@@ -1402,7 +1462,9 @@ void MainWindow::buildTouchUI()
                             connect(mb, &QPushButton::clicked, this,
                                     [this, modeId, paramKey, k, pw]() {
                                 pw->setVisible(false);
+                                if (tryStartPool(modeId, k)) return;   // multi-rig: modem drives band+chain
                                 if (!canStartNewMode()) return;
+                                if (!resolveAndSelectRig(modeId)) return;
                                 QJsonObject p; p[paramKey] = k;
                                 m_supervisor->startMode(modeId, p);
                                 setActiveMode(modeId, m_modeLoader->nameForId(modeId, m_language), k);
@@ -1479,6 +1541,7 @@ void MainWindow::buildTouchUI()
     root->addWidget(scroll, 1);
 
     refreshOperator();
+    reThemeInlineStyles();
 }
 
 // ---------------------------------------------------------------------------
@@ -1488,7 +1551,7 @@ void MainWindow::buildTouchUI()
 void MainWindow::buildStripUI()
 {
     clearUI();
-    setWindowOpacity(1.0);
+    setWindowOpacity(0.92);
     setWindowFlags(Qt::Window | Qt::FramelessWindowHint);
 
     const int STRIP_W = 80;
@@ -1497,7 +1560,7 @@ void MainWindow::buildStripUI()
     QWidget *central = new QWidget(this);
     central->setStyleSheet(
         "QWidget         { background: #0d0d0d; color: #e0e0e0; }"
-        "QPushButton     { background: #1a1a1a; color: #e0e0e0; border: 1px solid #2a2a2a; border-radius: 4px; }"
+        "QPushButton     { background: #000000; color: #e0e0e0; border: 1px solid #2a2a2a; border-radius: 4px; }"
         "QPushButton:hover { background: #2a2a2a; }"
         "QLabel#tile_label { color: #888; font-size: 9px; }"
         "QLabel#tile_value { color: #e0e0e0; font-size: 11px; font-weight: bold; }"
@@ -1531,7 +1594,7 @@ void MainWindow::buildStripUI()
 
     // Clock (HH:MM only — smaller font to fit at 80px)
     makeTile(m_clockLabel, "");
-    m_clockLabel->setStyleSheet("color: #ffa500; font-size: 13px; font-weight: bold;");
+    m_clockLabel->setStyleSheet("color: #b9ce34; font-size: 13px; font-weight: bold;");
 
     // GPS state — no sub-label, the colored text already says "GPS"
     makeTile(m_gpsLabel, "");
@@ -1546,47 +1609,12 @@ void MainWindow::buildStripUI()
         vl->setSpacing(0);
         m_callsignLabel = new QLabel(m_userConfig->callsign(), frame);
         m_callsignLabel->setAlignment(Qt::AlignCenter);
-        m_callsignLabel->setStyleSheet("color: #fcc419; font-size: 12px; font-weight: bold;");
+        m_callsignLabel->setStyleSheet("color: #b9ce34; font-size: 12px; font-weight: bold;");
         vl->addWidget(m_callsignLabel);
         m_gridLabel = new QLabel(m_userConfig->gridSquare(), frame);
         m_gridLabel->setAlignment(Qt::AlignCenter);
         m_gridLabel->setStyleSheet("color: #888; font-size: 10px;");
         vl->addWidget(m_gridLabel);
-        col->addWidget(frame);
-    }
-
-    // Rig model tile — short form (first word, parens stripped) populated by refreshInterfaces
-    {
-        QFrame *frame = new QFrame(central);
-        frame->setFixedHeight(TILE_H - 22);  // single-line, compact
-        frame->setStyleSheet("QFrame { background: #131313; border-radius: 4px; }");
-        QVBoxLayout *vl = new QVBoxLayout(frame);
-        vl->setContentsMargins(4, 2, 4, 2);
-        vl->setSpacing(0);
-        m_radioLabel = new QLabel(frame);
-        m_radioLabel->setAlignment(Qt::AlignCenter);
-        m_radioLabel->setStyleSheet("color: #9dbfad; font-size: 11px; font-weight: bold;");
-        vl->addWidget(m_radioLabel);
-        col->addWidget(frame);
-    }
-
-    // CAT + AUDIO side-by-side — saves vertical space; refreshInterfaces
-    // will set text/colour. Strip mode uses short labels ("CAT ✓" / "AUD ✓").
-    {
-        QFrame *frame = new QFrame(central);
-        frame->setFixedHeight(TILE_H - 14);  // shorter — single-line content
-        frame->setStyleSheet("QFrame { background: #131313; border-radius: 4px; }");
-        QHBoxLayout *hl = new QHBoxLayout(frame);
-        hl->setContentsMargins(2, 0, 2, 0);
-        hl->setSpacing(2);
-        m_catLabel = new QLabel(frame);
-        m_catLabel->setAlignment(Qt::AlignCenter);
-        m_catLabel->setStyleSheet("font-size: 10px; font-weight: bold;");
-        hl->addWidget(m_catLabel, 1);
-        m_audioLabel = new QLabel(frame);
-        m_audioLabel->setAlignment(Qt::AlignCenter);
-        m_audioLabel->setStyleSheet("font-size: 10px; font-weight: bold;");
-        hl->addWidget(m_audioLabel, 1);
         col->addWidget(frame);
     }
 
@@ -1601,7 +1629,7 @@ void MainWindow::buildStripUI()
     m_activeModeLabel->setObjectName("tile_value");
     m_activeModeLabel->setAlignment(Qt::AlignCenter);
     // Same green as the desktop UI's #activeModeLabel selector for consistency
-    m_activeModeLabel->setStyleSheet("color: #4ade80; font-size: 11px; font-weight: bold;");
+    m_activeModeLabel->setStyleSheet("color: #b9ce34; font-size: 11px; font-weight: bold;");
     m_activeModeLabel->setVisible(false);
     modeVL->addWidget(m_activeModeLabel);
 
@@ -1610,8 +1638,9 @@ void MainWindow::buildStripUI()
     btnRow->setContentsMargins(0, 0, 0, 0);
     m_stopBtn = new QPushButton("■", modeFrame);
     m_stopBtn->setObjectName("stopBtn");
-    m_stopBtn->setFixedSize(26, 26);
-    m_stopBtn->setStyleSheet("background: #c92a2a; color: white; border-radius: 4px; font-weight: bold;");
+    m_stopBtn->setToolTip(tr("Stop"));
+    m_stopBtn->setFixedSize(24, 24);
+    m_stopBtn->setStyleSheet("background: transparent; color: #e53935; border: none; font-size: 15px; font-weight: bold;");
     m_stopBtn->setVisible(false);
     connect(m_stopBtn, &QPushButton::clicked, this, &MainWindow::onStopClicked);
     btnRow->addStretch();
@@ -1635,7 +1664,7 @@ void MainWindow::buildStripUI()
     // Expand button at bottom
     QPushButton *expandBtn = new QPushButton("⮜", central);
     expandBtn->setFixedHeight(32);
-    expandBtn->setStyleSheet("background: #1f4432; color: #7de8b0; border: 1px solid #2a5a3a; border-radius: 4px; font-size: 16px; font-weight: bold;");
+    expandBtn->setStyleSheet("background: #2f3a14; color: #cfe07a; border: 1px solid #404e18; border-radius: 4px; font-size: 16px; font-weight: bold;");
     expandBtn->setToolTip("Expand dashboard");
     connect(expandBtn, &QPushButton::clicked, this, [this]() { setStripMode(false); });
     col->addWidget(expandBtn);
@@ -1657,6 +1686,7 @@ void MainWindow::buildStripUI()
         m_activeModeLabel->setVisible(true);
         m_stopBtn->setVisible(true);
     }
+    reThemeInlineStyles();
 }
 
 // ---------------------------------------------------------------------------
@@ -1666,7 +1696,7 @@ void MainWindow::buildStripUI()
 static QList<QJsonObject> loadRadios()
 {
     QList<QJsonObject> radios;
-    QDir dir("/opt/emcomm-tools/conf/radios.d");
+    QDir dir("/opt/liaisonos/conf/radios.d");
     for (const QString &fn : dir.entryList({"*.json"}, QDir::Files, QDir::Name)) {
         if (fn == "active-radio.json") continue;
         QFile f(dir.filePath(fn));
@@ -1684,7 +1714,7 @@ static QList<QJsonObject> loadRadios()
 
 static QString activeRadioId()
 {
-    QFileInfo fi("/opt/emcomm-tools/conf/radios.d/active-radio.json");
+    QFileInfo fi("/opt/liaisonos/conf/radios.d/active-radio.json");
     if (fi.isSymLink())
         return QFileInfo(fi.symLinkTarget()).completeBaseName();
     return QString();
@@ -1730,11 +1760,12 @@ void MainWindow::applyRadio()
                           : m_radioCombo->currentData().toString();
 
     // Set active-radio symlink
-    QString linkPath = "/opt/emcomm-tools/conf/radios.d/active-radio.json";
+    QString linkPath = "/opt/liaisonos/conf/radios.d/active-radio.json";
     QFile::remove(linkPath);
+    m_rigAutoSelected = false;   // operator picked manually → keep it across stops
     bool kissUsb = false;
     if (!radioId.isEmpty()) {
-        QString target = "/opt/emcomm-tools/conf/radios.d/" + radioId + ".json";
+        QString target = "/opt/liaisonos/conf/radios.d/" + radioId + ".json";
         QFile::link(target, linkPath);
 
         // Remember the choice on the persistence USB right away: the boot
@@ -1742,7 +1773,7 @@ void MainWindow::applyRadio()
         // this a reboot silently brings back whatever radio was last SAVED
         // (e.g. an HT), and the rig comes up with no CAT/PTT.
         QProcess detect;
-        detect.start(QStringLiteral("/opt/emcomm-tools/bin/et-persistence/et-persistence-detect"), QStringList());
+        detect.start(QStringLiteral("/opt/liaisonos/bin/et-persistence/et-persistence-detect"), QStringList());
         if (detect.waitForFinished(3000)) {
             const QString store = QString::fromUtf8(detect.readAllStandardOutput()).trimmed();
             if (!store.isEmpty() && QDir(store).exists()) {
@@ -1771,7 +1802,7 @@ void MainWindow::applyRadio()
         // radio). et-kiss-detect also stops any rigctld the DigiRig rule may
         // have started on the same CP210x. sudoers permits it passwordless.
         QProcess::startDetached("sudo",
-            {"/opt/emcomm-tools/sbin/et-kiss-detect"});
+            {"/opt/liaisonos/sbin/et-kiss-detect"});
     } else if (!radioId.isEmpty()) {
         // Restart rigctld so it re-reads active-radio.json and starts in the
         // right mode for the selected radio (Dummy for cat:false radios, full
@@ -1785,7 +1816,7 @@ void MainWindow::applyRadio()
         // on the same kind of CP210x interface (DigiRig...) stays claimed as a
         // TNC - no /dev/et-cat, no CAT/PTT. In order, in the background.
         QProcess::startDetached("sh", {"-c",
-            "sudo /opt/emcomm-tools/sbin/et-kiss-detect --clear; "
+            "sudo /opt/liaisonos/sbin/et-kiss-detect --clear; "
             "sudo systemctl restart rigctld"});
     }
 
@@ -1830,7 +1861,7 @@ void MainWindow::applyRadio()
         dl->addWidget(title);
 
         QLabel *body = new QLabel(dlg);
-        body->setStyleSheet("color: #9dbfad; font-family: monospace; font-size: 11px; background: #111; padding: 8px; border-radius: 4px;");
+        body->setStyleSheet("color: #bbbf8d; font-family: monospace; font-size: 11px; background: #111; padding: 8px; border-radius: 4px;");
         QStringList lines = notes.split('\n');
         QStringList html;
         for (const QString &l : lines)
@@ -1848,11 +1879,11 @@ void MainWindow::applyRadio()
         }
 
         QPushButton *ok = new QPushButton("OK — I've configured my radio", dlg);
-        ok->setStyleSheet("background: #2E7D32; color: #fff; padding: 8px; border-radius: 4px;");
+        ok->setStyleSheet(themed("background: #56691a; color: #fff; padding: 8px; border-radius: 4px;"));
         connect(ok, &QPushButton::clicked, dlg, &QDialog::accept);
         dl->addWidget(ok);
 
-        dlg->setStyleSheet("background-color: #1a1a1a; color: #e0e0e0;");
+        dlg->setStyleSheet("background-color: #000000; color: #e0e0e0;");
         dlg->exec();
         dlg->deleteLater();
     }
@@ -1911,7 +1942,7 @@ QString MainWindow::resolveAutoMode(const QMap<QString, QString> &map) const
     // the "default" (soundcard/Direwolf). So one button follows the rig the
     // operator selected — no second choice needed.
     QString key = "default";
-    QFile rf("/opt/emcomm-tools/conf/radios.d/active-radio.json");
+    QFile rf("/opt/liaisonos/conf/radios.d/active-radio.json");
     if (rf.open(QIODevice::ReadOnly)) {
         QJsonObject o = QJsonDocument::fromJson(rf.readAll()).object();
         rf.close();
@@ -1956,6 +1987,10 @@ void MainWindow::onModeButtonClicked(const QString &modeId)
         return lbl;
     };
 
+    if (tryStartPool(baseId)) return;   // multi-rig pool engine handled it
+
+    if (!resolveAndSelectRig(baseId)) return;
+
     if (!modem.isEmpty()) {
         QJsonObject params;
         params["modem"] = modem;
@@ -1988,6 +2023,12 @@ void MainWindow::fastPoll()
 
 void MainWindow::onStopClicked()
 {
+    // Stop every pooled rig via the existing stop-pool IPC (covers pool modes
+    // with no window to close, e.g. standalone Mercury / headless TNCs), then
+    // the legacy engine. Works regardless of the supervisor's _cmd_stop.
+    const QJsonObject pool = m_supervisor->poolStatusSync(1500);
+    for (auto it = pool.constBegin(); it != pool.constEnd(); ++it)
+        m_supervisor->stopPool(it.key());
     m_supervisor->stopAll();
     setActiveMode(QString());
     fastPoll();
@@ -2017,6 +2058,44 @@ void MainWindow::onStatusReceived(const QJsonObject &status)
         modeName = m_modeLoader->nameForId(mode, m_language);
     setActiveMode(mode, modeName);
 
+    // ---- multi-rig pool: reflect running pool modes as "mode ▸ rig" ----
+    const QJsonObject pool = m_supervisor->poolStatusSync(1500);
+    if (!pool.isEmpty() && m_activeModeLabel) {
+        QStringList lines;                 // one mode per line, real app name
+        for (auto it = pool.constBegin(); it != pool.constEnd(); ++it) {
+            const QJsonObject r = it.value().toObject();
+            QString app = r.value("app").toString();
+            if (app.isEmpty()) app = r.value("mode").toString();
+            QString mdl = r.value("model").toString();
+            if (mdl.isEmpty()) mdl = it.key();
+            lines << QString("● %1 ▸ %2").arg(app.toHtmlEscaped(), mdl.toHtmlEscaped());
+        }
+        m_activeModeLabel->setTextFormat(Qt::RichText);
+        m_activeModeLabel->setText(lines.join("<br>"));
+        m_activeModeLabel->setVisible(true);
+        // Pool modes never set m_activeMode, so setActiveMode() never shows the
+        // STOP button for them — show it (and the touch mode bar that holds it)
+        // here, so a mode with no window to close (standalone Mercury, headless
+        // TNCs) can still be stopped. STOP tears down all pool rigs supervisor-
+        // side.
+        if (m_stopBtn) m_stopBtn->setVisible(true);
+        if (centralWidget()) {
+            QWidget *mbar = centralWidget()->property("touchModeBar").value<QWidget*>();
+            if (mbar) mbar->setVisible(true);
+        }
+    } else if (pool.isEmpty() && mode.isEmpty() && m_activeModeLabel) {
+        // Pool drained AND no legacy mode → clear the stale "● … ▸ …" line.
+        // setActiveMode("") can't do this: m_activeMode never leaves "" for
+        // pool modes, so its no-change early-return never touches the label.
+        m_activeModeLabel->setText("");
+        m_activeModeLabel->setVisible(false);
+        if (m_stopBtn) m_stopBtn->setVisible(false);
+        if (centralWidget()) {
+            QWidget *mbar = centralWidget()->property("touchModeBar").value<QWidget*>();
+            if (mbar) mbar->setVisible(false);
+        }
+    }
+
     // Update process list
     if (!m_processBox) return;
 
@@ -2038,7 +2117,7 @@ void MainWindow::onStatusReceived(const QJsonObject &status)
         QString pid     = p.value("pid").toVariant().toString();
 
         QString color, symbol;
-        if (state == "RUNNING")              { color = "#4ade80"; symbol = "●"; }
+        if (state == "RUNNING")              { color = m_accent; symbol = "●"; }
         else if (state == "CRASHED" ||
                  state == "FAILED")          { color = "#f87171"; symbol = "✗"; lastCrash = name; }
         else                                 { color = "#666666"; symbol = "○"; }
@@ -2175,6 +2254,140 @@ void MainWindow::showRecentToast(const QString &msg, int durationMs)
 
 // ---------------------------------------------------------------------------
 
+void MainWindow::setActiveRadioFile(const QString &rigId)
+{
+    // Point active-radio.json at the chosen rig (same mechanism as the radio
+    // selector); the supervisor reads it when it starts the mode.
+    const QString linkPath = "/opt/liaisonos/conf/radios.d/active-radio.json";
+    QFile::remove(linkPath);
+    if (!rigId.isEmpty())
+        QFile::link("/opt/liaisonos/conf/radios.d/" + rigId + ".json", linkPath);
+}
+
+bool MainWindow::tryStartPool(const QString &baseId, const QString &modem)
+{
+    const QJsonObject r = m_supervisor->poolResolveSync(baseId, 3000, modem);
+    if (r.isEmpty())                       return false;  // engine down → legacy
+    if (!r.value("poolable").toBool())     return false;  // not a pool mode → legacy
+    if (r.value("pool").toArray().isEmpty()) return false; // no bound rigs → legacy
+
+    const QJsonArray freeRigs = r.value("free").toArray();
+    if (freeRigs.isEmpty()) {              // none free: diagnose, don't fall back
+        const QJsonArray cap = r.value("capable").toArray();
+        QString msg;
+        if (cap.isEmpty()) {
+            QStringList bl;
+            for (const QJsonValue &b : r.value("requires_bands").toArray())
+                bl << b.toString();
+            msg = bl.isEmpty()
+                ? tr("No bound rig is available for this mode.")
+                : tr("No bound rig can run this mode (needs %1).").arg(bl.join("/"));
+        } else {
+            QStringList busy;
+            for (const QJsonValue &v : r.value("busy").toArray()) {
+                const QJsonObject o = v.toObject();
+                busy << QString("%1 — %2").arg(o.value("model").toString(),
+                                               o.value("running_mode").toString());
+            }
+            msg = tr("All capable rigs are busy:\n%1\n\nClose one of its apps to free it.")
+                      .arg(busy.join("\n"));
+        }
+        QMessageBox::warning(this, tr("No free rig"), msg);
+        return true;                       // handled (do not start legacy)
+    }
+
+    QString rigId, rigModel;
+    if (freeRigs.size() == 1) {
+        const QJsonObject o = freeRigs.first().toObject();
+        rigId = o.value("id").toString();
+        rigModel = o.value("model").toString();
+    } else {                               // 2+ free: operator always chooses
+        QStringList items, ids, models;
+        for (const QJsonValue &v : freeRigs) {
+            const QJsonObject o = v.toObject();
+            items  << QString("%1  [%2]").arg(o.value("model").toString(),
+                                              o.value("id").toString());
+            ids    << o.value("id").toString();
+            models << o.value("model").toString();
+        }
+        bool ok = false;
+        const QString pick = QInputDialog::getItem(
+            this, tr("Choose rig"), tr("Start %1 on which rig?").arg(baseId),
+            items, 0, false, &ok);
+        const int i = (ok ? items.indexOf(pick) : -1);
+        if (i < 0) return true;            // cancelled → handled
+        rigId = ids.at(i);
+        rigModel = models.at(i);
+    }
+
+    m_supervisor->startPool(baseId, rigId, modem);
+    showRecentToast(tr("Starting on %1").arg(rigModel), 4000);
+    return true;
+}
+
+bool MainWindow::resolveAndSelectRig(const QString &baseId)
+{
+    const QJsonObject r = m_supervisor->resolveRigSync(baseId, 2000);
+    if (r.isEmpty())
+        return true;                      // resolver unavailable → legacy: proceed
+
+    const QJsonArray pool = r.value("pool").toArray();
+    if (pool.isEmpty())
+        return true;                      // no bound rigs → legacy active-radio flow
+
+    const QJsonArray freeRigs = r.value("free").toArray();
+    if (freeRigs.isEmpty()) {             // none_free
+        const QJsonArray cap = r.value("capable").toArray();
+        QString msg;
+        if (cap.isEmpty()) {
+            QStringList bl;
+            for (const QJsonValue &b : r.value("requires_bands").toArray())
+                bl << b.toString();
+            msg = tr("No bound rig can run this mode (needs %1).").arg(bl.join("/"));
+        } else {
+            QStringList busy;
+            for (const QJsonValue &v : r.value("busy").toArray()) {
+                const QJsonObject o = v.toObject();
+                busy << QString("%1 — %2").arg(o.value("model").toString(),
+                                               o.value("running_mode").toString());
+            }
+            msg = tr("All capable rigs are busy:\n%1\n\nStop one first.")
+                      .arg(busy.join("\n"));
+        }
+        QMessageBox::warning(this, tr("No free rig"), msg);
+        return false;
+    }
+
+    QString rigId, rigModel;
+    if (freeRigs.size() == 1) {
+        const QJsonObject o = freeRigs.first().toObject();
+        rigId = o.value("id").toString();
+        rigModel = o.value("model").toString();
+    } else {                              // needs_pick: operator always chooses
+        QStringList items, ids, models;
+        for (const QJsonValue &v : freeRigs) {
+            const QJsonObject o = v.toObject();
+            items  << QString("%1  [%2]").arg(o.value("model").toString(),
+                                              o.value("id").toString());
+            ids    << o.value("id").toString();
+            models << o.value("model").toString();
+        }
+        bool ok = false;
+        const QString pick = QInputDialog::getItem(
+            this, tr("Choose rig"), tr("Start %1 on which rig?").arg(baseId),
+            items, 0, false, &ok);
+        const int i = (ok ? items.indexOf(pick) : -1);
+        if (i < 0) return false;          // cancelled
+        rigId = ids.at(i);
+        rigModel = models.at(i);
+    }
+
+    setActiveRadioFile(rigId);
+    m_activeRigModel = rigModel;
+    m_rigAutoSelected = true;     // resolver-picked → free it again on stop
+    return true;
+}
+
 void MainWindow::setActiveMode(const QString &modeId, const QString &modeName,
                                const QString &modem)
 {
@@ -2204,6 +2417,11 @@ void MainWindow::setActiveMode(const QString &modeId, const QString &modeName,
     m_activeMode     = modeId;
     m_activeModeName = modeName.isEmpty() ? modeId : modeName;
     m_activeModem    = newModem;
+    if (modeId.isEmpty())
+        m_activeRigModel.clear();        // mode stopped → drop the rig tag only
+        // NOTE: do NOT clear active-radio.json here — today's shared rigctld
+        // REQUIRES it to exist (clearing it breaks "No active radio defined").
+        // "idle = free" belongs in the per-rig rigctld model (no active-radio).
 
     if (!modeId.isEmpty() && m_modeButtons.contains(modeId))
         m_modeButtons[modeId]->setProperty("active", true);
@@ -2225,6 +2443,8 @@ void MainWindow::setActiveMode(const QString &modeId, const QString &modeName,
                 display = m_menu ? m_menu->stripLabelFor(modeId, fallback) : fallback;
             } else {
                 display = "● " + m_activeModeName;
+                if (!m_activeRigModel.isEmpty())
+                    display += " - " + m_activeRigModel;   // MODE - RIG
             }
         }
         m_activeModeLabel->setText(display);
@@ -2293,7 +2513,7 @@ void MainWindow::onGpsNotify()
                 m_userConfig->updateGpsPosition(grid, lat, lon);
                 if (m_gridLabel) {
                     m_gridLabel->setText(grid);
-                    m_gridLabel->setStyleSheet("font-size: 12px; font-weight: bold; color: #4ade80;");
+                    m_gridLabel->setStyleSheet(themed("font-size: 12px; font-weight: bold; color: #b9ce34;"));
                 }
                 refreshInterfaces();   // flip GPS dot to green now, not at next poll tick
                 return;
@@ -2322,9 +2542,9 @@ void MainWindow::onGpsNotify()
         } else if (msg == "gps:closed" || msg == "gps:stop") {
             m_gpsActive = false;
             if (m_gridLabel) {
-                m_gridLabel->setStyleSheet(m_userConfig->tracking()
-                    ? "font-size: 12px; font-weight: bold; color: #4ade80;"
-                    : "font-size: 12px; color: #9e9e9e;");
+                m_gridLabel->setStyleSheet(themed(m_userConfig->tracking()
+                    ? "font-size: 12px; font-weight: bold; color: #b9ce34;"
+                    : "font-size: 12px; color: #9e9e9e;"));
             }
             refreshInterfaces();   // → YELLOW (or RED if device also gone)
         }
@@ -2343,9 +2563,9 @@ void MainWindow::refreshOperator()
     if (m_gridLabel) {
         QString gs = m_userConfig->gridSquare();
         m_gridLabel->setText(gs.isEmpty() ? "—" : gs);
-        m_gridLabel->setStyleSheet(m_userConfig->tracking()
-            ? "font-size: 12px; font-weight: bold; color: #4ade80;"
-            : "font-size: 12px; color: #9e9e9e;");
+        m_gridLabel->setStyleSheet(themed(m_userConfig->tracking()
+            ? "font-size: 12px; font-weight: bold; color: #b9ce34;"
+            : "font-size: 12px; color: #9e9e9e;"));
     }
 }
 
@@ -2430,10 +2650,10 @@ void MainWindow::refreshRecentModes()
             const bool isActive = (m_activeMode == baseId)
                                && (modem.isEmpty() || modem == m_activeModem);
             card->setProperty("active", isActive);
-            card->setStyleSheet(
-                "QFrame { background: #1a1a1a; border: 1px solid #2a2a2a; border-radius: 6px; }"
-                "QFrame[active=\"true\"] { background: #1a3a1a; border: 1px solid #4ade80; }"
-            );
+            card->setStyleSheet(themed(
+                "QFrame { background: #000000; border: 1px solid #2a2a2a; border-radius: 6px; }"
+                "QFrame[active=\"true\"] { background: #2a3310; border: 1px solid #b9ce34; }"
+            ));
 
             QVBoxLayout *cl = new QVBoxLayout(card);
             cl->setContentsMargins(2, 2, 2, 2);
@@ -2455,9 +2675,9 @@ void MainWindow::refreshRecentModes()
             }
             QLabel *txtLbl = new QLabel(text, card);
             txtLbl->setAlignment(Qt::AlignCenter);
-            txtLbl->setStyleSheet(QString(
+            txtLbl->setStyleSheet(themed(QString(
                 "background: transparent; border: none; font-size: 10px; font-weight: bold;"
-                "color: %1;").arg(isActive ? "#4ade80" : "#e0e0e0"));
+                "color: %1;").arg(isActive ? "#b9ce34" : "#e0e0e0")));
             cl->addWidget(txtLbl, 1);
 
             // Click handling — install an event filter on the frame to trigger
@@ -2478,7 +2698,7 @@ void MainWindow::refreshRecentModes()
             delete item;
         }
         const QString cardSS =
-            "QPushButton { background: #1e3a1e; color: #e8e8e8; border: 1px solid #3a6b3a;"
+            "QPushButton { background: #1e3a1e; color: #e8e8e8; border: 1px solid #4e5e1c;"
             "  border-radius: 10px; font-size: 15px; font-weight: bold;"
             "  text-align: center; }"
             "QPushButton:pressed { background: #2d5a2d; }";
@@ -2499,7 +2719,7 @@ void MainWindow::refreshRecentModes()
             }
             QPushButton *rbtn = new QPushButton(rname);
             rbtn->setMinimumHeight(80);
-            rbtn->setStyleSheet(cardSS);
+            rbtn->setStyleSheet(themed(cardSS));
             bool active = (m_activeMode == baseId)
                        && (modem.isEmpty() || modem == m_activeModem);
             rbtn->setProperty("active", active);
@@ -2522,7 +2742,7 @@ void MainWindow::toggleOperatorEditor()
     bool opening = !m_operatorEditor->isVisible();
     if (opening) {
         // Populate fields from current config
-        m_editCallsign->setText(m_userConfig->callsign());
+        loadCallsignsIntoCombo();
         m_editGrid->setText(m_userConfig->gridSquare());
 
         QFile f(QDir::homePath() + "/.config/liaisonos/user.json");
@@ -2541,18 +2761,100 @@ void MainWindow::toggleOperatorEditor()
     m_operatorEditor->setVisible(opening);
 }
 
+void MainWindow::buildCallsignRow(QVBoxLayout *lay, bool touch)
+{
+    // Callsign as a LIST: pick the active one, add (+) or remove (-). The
+    // selected entry is written to user.json "callsign" on save (what every
+    // mode reads); the full list is stored as "callsigns".
+    QLabel *l = new QLabel("Callsign", m_operatorEditor);
+    l->setStyleSheet(touch ? "color:#9e9e9e; font-size:13px;"
+                           : "color:#888; font-size:10px;");
+    lay->addWidget(l);
+
+    QWidget *row = new QWidget(m_operatorEditor);
+    QHBoxLayout *rl = new QHBoxLayout(row);
+    rl->setContentsMargins(0, 0, 0, 0);
+    rl->setSpacing(6);
+
+    m_callsignCombo = new QComboBox(row);
+    if (touch) m_callsignCombo->setMinimumHeight(46);
+    m_callsignCombo->setStyleSheet(
+        "QComboBox { background:#2d2d2d; color:#e0e0e0; border:1px solid #444;"
+        " border-radius:3px; padding:4px; }"
+        "QComboBox QAbstractItemView { background:#2d2d2d; color:#e0e0e0;"
+        " selection-background-color:#FFA500; selection-color:#000; }");
+    rl->addWidget(m_callsignCombo, 1);
+
+    QPushButton *addBtn = new QPushButton("+", row);
+    QPushButton *delBtn = new QPushButton("-", row);
+    // The GLOBAL QPushButton rule sets padding:9px 14px + text-align:left,
+    // which squeezed the single glyph into a "dot". Override padding + align
+    // and set font-size INLINE (a widget stylesheet beats the app stylesheet).
+    const QString btnSS = QString(
+        "QPushButton { background:#444; color:#ffffff; border:1px solid #666;"
+        " border-radius:3px; padding:0px; margin:0px; text-align:center;"
+        " font-size:%1px; font-weight:bold; }"
+        "QPushButton:hover { background:#555; }").arg(touch ? 22 : 17);
+    for (QPushButton *b : {addBtn, delBtn}) {
+        b->setFixedSize(touch ? 40 : 26, touch ? 44 : 26);   // small square
+        b->setStyleSheet(btnSS);
+    }
+    addBtn->setToolTip(tr("Add a callsign"));
+    delBtn->setToolTip(tr("Remove the selected callsign"));
+    rl->addWidget(addBtn);
+    rl->addWidget(delBtn);
+    lay->addWidget(row);
+
+    connect(addBtn, &QPushButton::clicked, this, [this]() {
+        bool ok = false;
+        QString c = QInputDialog::getText(this, tr("Add callsign"),
+                        tr("New callsign:"), QLineEdit::Normal, QString(), &ok)
+                        .trimmed().toUpper();
+        if (ok && !c.isEmpty() && m_callsignCombo->findText(c) < 0) {
+            m_callsignCombo->addItem(c);
+            m_callsignCombo->setCurrentText(c);   // newly added becomes active
+        }
+    });
+    connect(delBtn, &QPushButton::clicked, this, [this]() {
+        if (m_callsignCombo->count() > 1)
+            m_callsignCombo->removeItem(m_callsignCombo->currentIndex());
+    });
+}
+
+void MainWindow::loadCallsignsIntoCombo()
+{
+    if (!m_callsignCombo) return;
+    m_callsignCombo->clear();
+    const QString active = m_userConfig->callsign().trimmed().toUpper();
+    QStringList list;
+    QFile f(QDir::homePath() + "/.config/liaisonos/user.json");
+    if (f.open(QIODevice::ReadOnly)) {
+        const QJsonObject obj = QJsonDocument::fromJson(f.readAll()).object();
+        f.close();
+        for (const QJsonValue &v : obj.value("callsigns").toArray()) {
+            const QString c = v.toString().trimmed().toUpper();
+            if (!c.isEmpty() && !list.contains(c)) list << c;
+        }
+    }
+    if (!active.isEmpty() && !list.contains(active)) list.prepend(active);
+    m_callsignCombo->addItems(list);
+    if (!active.isEmpty()) m_callsignCombo->setCurrentText(active);
+}
+
 void MainWindow::saveOperator()
 {
     if (!m_operatorEditor) return;
 
-    QString callsign = m_editCallsign->text().trimmed().toUpper();
+    QString callsign = m_callsignCombo ? m_callsignCombo->currentText().trimmed().toUpper()
+                                        : QString();
     QString grid     = m_editGrid->text().trimmed().toUpper();
     QString name     = m_editName->text().trimmed();
     QString password = m_editPassword->text().trimmed();
     QString lang     = m_editLang->currentData().toString();
 
     if (callsign.isEmpty()) {
-        m_editCallsign->setStyleSheet("background: #3a1a1a; color: #f87171; border: 1px solid #f87171; border-radius: 3px; padding: 4px;");
+        if (m_callsignCombo)
+            m_callsignCombo->setStyleSheet("background:#3a1a1a; color:#f87171; border:1px solid #f87171; border-radius:3px; padding:4px;");
         return;
     }
 
@@ -2564,7 +2866,17 @@ void MainWindow::saveOperator()
         obj = QJsonDocument::fromJson(f.readAll()).object();
         f.close();
     }
-    obj["callsign"] = callsign;
+    obj["callsign"] = callsign;   // the SELECTED callsign — what every mode reads
+    // Persist the full list so the picker remembers all of them next time.
+    if (m_callsignCombo) {
+        QJsonArray calls;
+        for (int i = 0; i < m_callsignCombo->count(); ++i) {
+            const QString c = m_callsignCombo->itemText(i).trimmed().toUpper();
+            if (!c.isEmpty() && !calls.contains(QJsonValue(c))) calls.append(c);
+        }
+        if (!calls.contains(QJsonValue(callsign))) calls.append(callsign);
+        obj["callsigns"] = calls;
+    }
     obj["grid"]     = grid;
     obj["name"]     = name;
     obj["language"] = lang;
@@ -2602,6 +2914,38 @@ void MainWindow::saveOperator()
 // Interface refresh
 // ---------------------------------------------------------------------------
 
+// Ask rigctld for the frequency, asynchronously, at most every 5 s. The
+// result drives the CAT tile: digits > 0 back = the radio answered (green);
+// an error, empty output or a 3 s hang = rigctld is up but DEAF (red "no
+// answer") — wrong profile, swapped twin port or wrong baud, the states the
+// old "symlink exists = green" check could never see.
+void MainWindow::startCatProbe()
+{
+    if (m_catProbe) return;                                     // one in flight
+    if (m_catProbeAge.isValid() && m_catProbeAge.elapsed() < 5000) return;
+    m_catProbeAge.start();
+    m_catProbe = new QProcess(this);
+    QTimer::singleShot(3000, m_catProbe, [this] {               // a hung probe IS a deaf CAT
+        if (m_catProbe) m_catProbe->kill();
+    });
+    connect(m_catProbe,
+            QOverload<int, QProcess::ExitStatus>::of(&QProcess::finished),
+            this, [this](int code, QProcess::ExitStatus st) {
+        const QString out = QString::fromUtf8(m_catProbe->readAllStandardOutput()).trimmed();
+        m_catProbe->deleteLater();
+        m_catProbe = nullptr;
+        bool num = false;
+        const double f = out.section('\n', 0, 0).toDouble(&num);
+        const CatState now = (st == QProcess::NormalExit && code == 0 && num && f > 0)
+                                 ? CatAnswered : CatDeaf;
+        if (now != m_catState) {
+            m_catState = now;
+            refreshInterfaces();                                // repaint the tile
+        }
+    });
+    m_catProbe->start("rigctl", {"-m", "2", "-r", "localhost:4532", "f"});
+}
+
 void MainWindow::refreshInterfaces()
 {
     if (m_gpsLabel) {
@@ -2614,7 +2958,7 @@ void MainWindow::refreshInterfaces()
         if (!gpsOk) {
             color = "#cc0000"; mark = "✗";
         } else if (m_gpsActive) {
-            color = "#4ade80"; mark = "✓";   // fix active
+            color = m_accent; mark = "✓";   // fix active
         } else {
             color = "#fcc419"; mark = "●";   // gps available, no fix yet
         }
@@ -2627,7 +2971,7 @@ void MainWindow::refreshInterfaces()
     // Radio config drives CAT logic (rigId == 1 means no rig control).
     // Load it even in Strip mode, where m_radioLabel doesn't exist, so we
     // can still compute CAT N/A vs ✓/✗ correctly for the CAT tile.
-    const QString ACTIVE_RADIO = "/opt/emcomm-tools/conf/radios.d/active-radio.json";
+    const QString ACTIVE_RADIO = "/opt/liaisonos/conf/radios.d/active-radio.json";
     QString radioName = "Not configured";
     int rigId = -1;
     bool radioFileExists = false;
@@ -2643,7 +2987,11 @@ void MainWindow::refreshInterfaces()
         if (doc.isObject()) {
             radioName = doc.object().value("model").toString(radioName);
             rigId = doc.object().value("rigctrl").toObject().value("id").toInt(-1);
+            if (rigId < 0)   // some profiles store the id as a string ("3081")
+                rigId = doc.object().value("rigctrl").toObject().value("id").toString().toInt();
             radioHasCat = doc.object().value("cat").toBool(true);
+            m_catPttOnly = doc.object().value("rigctrl").toObject()
+                               .value("pttOnly").toBool(false);
             if (doc.object().contains("kiss_usb")) {
                 radioIsKissTnc = true; kissDev = "/dev/et-kiss"; kissIsUsb = true;
             } else if (doc.object().contains("bluetooth")) {
@@ -2662,54 +3010,6 @@ void MainWindow::refreshInterfaces()
         } else {
             m_radioLabel->setText("Radio: " + radioName);
         }
-    }
-
-    if (!m_catLabel || !m_audioLabel)
-        return;
-
-    // Strip mode uses shorter text + preserves the compact font we set in buildStripUI
-    const QString stripFont = m_stripMode ? " font-size: 10px; font-weight: bold;" : "";
-
-    if (radioIsKissTnc) {
-        // KISS TNC (USB TH-D72 via /dev/et-kiss, or a Bluetooth HT via
-        // /dev/rfcomm0): no CAT and no PC audio — show ONE indicator in the CAT
-        // slot instead of a misleading "CAT: N/A" + red "Audio: ✗".
-        bool up = QFile::exists(kissDev);
-        if (up) {
-            m_catLabel->setText(m_stripMode ? "KISS ✓" : "KISS TNC: ✓");
-            m_catLabel->setStyleSheet(QString("color: #4ade80;%1").arg(stripFont));
-        } else if (kissIsUsb) {
-            // USB: /dev/et-kiss gone means the HT is unplugged — a real fault.
-            m_catLabel->setText(m_stripMode ? "KISS ✗" : "KISS TNC: ✗");
-            m_catLabel->setStyleSheet(QString("color: #cc0000;%1").arg(stripFont));
-        } else {
-            // Bluetooth: /dev/rfcomm0 is bound only when a KISS mode starts, so
-            // "not bound yet" is normal, not a fault — show neutral gray.
-            m_catLabel->setText(m_stripMode ? "KISS —" : "KISS TNC: —");
-            m_catLabel->setStyleSheet(QString("color: #666666;%1").arg(stripFont));
-        }
-    } else if (radioFileExists && !radioHasCat) {
-        // Known no-CAT radio (cat:false in its JSON) — gray N/A.
-        m_catLabel->setText(m_stripMode ? "CAT —" : "CAT: N/A");
-        m_catLabel->setStyleSheet(QString("color: #666666;%1").arg(stripFont));
-    } else if (QFile::exists("/dev/et-cat")) {
-        m_catLabel->setText(m_stripMode ? "CAT ✓" : "CAT: ✓");
-        m_catLabel->setStyleSheet(QString("color: #4ade80;%1").arg(stripFont));
-    } else {
-        m_catLabel->setText(m_stripMode ? "CAT ✗" : "CAT: ✗");
-        m_catLabel->setStyleSheet(QString("color: #cc0000;%1").arg(stripFont));
-    }
-
-    if (radioIsKissTnc) {
-        // KISS TNC status is shown in the CAT slot above; hide the audio tile.
-        m_audioLabel->setText("");
-        m_audioLabel->setStyleSheet(stripFont);
-    } else if (QFile::exists("/dev/et-audio")) {
-        m_audioLabel->setText(m_stripMode ? "AUD ✓" : "Audio: ✓");
-        m_audioLabel->setStyleSheet(QString("color: #4ade80;%1").arg(stripFont));
-    } else {
-        m_audioLabel->setText(m_stripMode ? "AUD ✗" : "Audio: ✗");
-        m_audioLabel->setStyleSheet(QString("color: #cc0000;%1").arg(stripFont));
     }
 
     // TNC / VARA / Mercury IP:PORT label — shown only for relevant active modes
@@ -2733,19 +3033,24 @@ void MainWindow::refreshInterfaces()
                 chk.waitForFinished(2000);
                 bool up = chk.readAllStandardOutput().contains(port.toUtf8());
                 m_tncLabel->setText(QString("TNC: %1 %2:%3").arg(up ? "✓" : "✗").arg(ip).arg(port));
-                m_tncLabel->setStyleSheet(up ? "color: #4ade80;" : "color: #cc0000;");
+                m_tncLabel->setStyleSheet(themed(up ? "color: #b9ce34;" : "color: #cc0000;"));
             } else if (isMercury) {
                 m_tncLabel->setText(QString("Mercury: %1:8300").arg(ip));
-                m_tncLabel->setStyleSheet("color: #4ade80;");
+                m_tncLabel->setStyleSheet(themed("color: #b9ce34;"));
             } else {
                 m_tncLabel->setText(QString("VARA: %1:8300").arg(ip));
-                m_tncLabel->setStyleSheet("color: #4ade80;");
+                m_tncLabel->setStyleSheet(themed("color: #b9ce34;"));
             }
             m_tncLabel->setVisible(true);
         } else {
             m_tncLabel->setVisible(false);
         }
     }
+
+    // Hide the whole INTERFACES section when it has nothing to show — its only
+    // content now is the TNC/VARA/Mercury IP line.
+    if (m_ifaceSection)
+        m_ifaceSection->setVisible(m_tncLabel && m_tncLabel->isVisible());
 }
 
 // ---------------------------------------------------------------------------
@@ -2818,14 +3123,14 @@ void MainWindow::updateToggleVisual(const QString &id)
     const bool offWhenExists = m_toggleOffWhenExists.value(id, true);
     const bool on = isFileToggleOn(path, offWhenExists);
 
-    // Orange (#FFA500) when ON, muted gray when OFF — matches LiaisonOS
+    // Orange (#b9ce34) when ON, muted gray when OFF — matches LiaisonOS
     // accent palette. Rebuild the stylesheet on each call so subsequent
     // state changes pick up immediately.
     static const char *onSS =
-        "QPushButton { background: #FFA500; color: #1a1a1a; "
-        "  border: 1px solid #FFA500; border-radius: 4px; font-weight: bold; "
+        "QPushButton { background: #b9ce34; color: #000000; "
+        "  border: 1px solid #b9ce34; border-radius: 4px; font-weight: bold; "
         "  padding: 8px; }"
-        "QPushButton:hover { background: #ffb733; }";
+        "QPushButton:hover { background: #cfe07a; }";
     static const char *offSS =
         "QPushButton { background: #2a2a2a; color: #888; "
         "  border: 1px solid #444; border-radius: 4px; padding: 8px; }"
@@ -2834,7 +3139,7 @@ void MainWindow::updateToggleVisual(const QString &id)
     const QList<QPushButton*> &btns = m_toggleButtons.value(id);
     for (QPushButton *b : btns) {
         if (!b) continue;
-        b->setStyleSheet(on ? onSS : offSS);
+        b->setStyleSheet(themed(QString(on ? onSS : offSS)));
         // Append " ON" / " OFF" to the label so state is unambiguous in
         // both rendering modes (Desktop sidebar AND Touch card).
         QString base = b->text();

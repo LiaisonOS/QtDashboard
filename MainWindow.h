@@ -12,6 +12,8 @@
 
 #include <QMainWindow>
 #include <QTimer>
+#include <QElapsedTimer>
+#include <QProcess>
 #include <QLabel>
 #include <QMap>
 #include <QPushButton>
@@ -20,6 +22,7 @@
 #include <QJsonArray>
 #include <QLineEdit>
 #include <QComboBox>
+class QVBoxLayout;
 #include <QEvent>
 #include <QUdpSocket>
 #include <QFileSystemWatcher>
@@ -51,6 +54,8 @@ private slots:
     void updateClock();
     void refreshInterfaces();
     void refreshOperator();
+    void buildCallsignRow(QVBoxLayout *lay, bool touch);
+    void loadCallsignsIntoCombo();
     void refreshRecentModes();
     void fastPoll();
     void toggleOperatorEditor();
@@ -64,12 +69,33 @@ private:
     // Resolve an "auto" menu item to a mode id from the active radio profile
     // (kiss_usb / bluetooth / default). Returns empty if nothing maps.
     QString resolveAutoMode(const QMap<QString, QString> &map) const;
+
+    // Multi-rig (Liaison Pro): before a mode starts, ask the supervisor which
+    // bound rig should run it. Sets active-radio to the chosen rig and returns
+    // true to proceed; false to abort (operator cancelled, or no free rig).
+    // Legacy (no bound rigs) → returns true unchanged (current active radio).
+    bool resolveAndSelectRig(const QString &baseId);
+    // Multi-rig pool: resolve a free rig and dispatch via the supervisor pool
+    // engine. Returns true when it handled the start (dispatched, showed
+    // none-free, or the operator cancelled); false → not a pool start, fall
+    // through to the legacy single-rig path.
+    bool tryStartPool(const QString &baseId, const QString &modem = QString());
+    void setActiveRadioFile(const QString &rigId);
+
     void buildDesktopUI();
     void buildTouchUI();
     void buildStripUI();
     void setStripMode(bool enabled);
     void clearUI();
     void applyStyleSheet();
+    QString builtinStyleSheet();
+    QString themed(QString css) const;
+    void rebuildCurrentUI();
+    void reThemeInlineStyles();
+    QString m_appliedTheme;
+    QString m_accent    = "#b9ce34";
+    QString m_accentBg  = "#2a3310";
+    QString m_accentMid = "#56691a";
     void startClockTimer();
     // The optional `modem` parameter is the param-mode option key (e.g.
     // "vara-hf"). It's stored separately from modeId so highlighting can
@@ -98,6 +124,15 @@ private:
     QLabel       *m_radioLabel      = nullptr;
     QLabel       *m_catLabel        = nullptr;
     QLabel       *m_audioLabel      = nullptr;
+    // CAT liveness: green must mean "the radio ANSWERED", not "the udev
+    // symlink exists" — a deaf rigctld showed CAT ✓ while every packet mode
+    // refused to start. Async probe (rigctl f via rigctld), 5 s throttle.
+    enum CatState { CatUnknown = 0, CatAnswered, CatDeaf };
+    void           startCatProbe();
+    QProcess      *m_catProbe   = nullptr;
+    QElapsedTimer  m_catProbeAge;
+    CatState       m_catState   = CatUnknown;
+    bool           m_catPttOnly = false;
     QLabel       *m_tncLabel        = nullptr;
     QLabel       *m_activeModeLabel = nullptr;
     QPushButton  *m_stopBtn         = nullptr;
@@ -113,9 +148,11 @@ private:
 
     // Interfaces inline editor
     QWidget      *m_ifaceEditor     = nullptr;
+    QWidget      *m_ifaceSection    = nullptr;  // INTERFACES card; hidden when empty
     QComboBox    *m_radioCombo      = nullptr;
     QLabel       *m_radioNotesLabel = nullptr;
     QLineEdit    *m_editCallsign    = nullptr;
+    QComboBox    *m_callsignCombo   = nullptr;
     QLineEdit    *m_editGrid        = nullptr;
     QLineEdit    *m_editLat         = nullptr;
     QLineEdit    *m_editLon         = nullptr;
@@ -126,6 +163,8 @@ private:
     QString       m_activeMode;
     QString       m_activeModeName;
     QString       m_activeModem;     // "" for non-param modes
+    QString       m_activeRigModel;  // multi-rig: model of the rig running the active mode (status line)
+    bool          m_rigAutoSelected = false;  // active radio was resolver-picked (clear it when the mode stops → rig is free again)
 
     // Tiny in-line warning shown just above the Recent section.
     // Replaces the modal error dialog for soft errors (e.g. "mode already

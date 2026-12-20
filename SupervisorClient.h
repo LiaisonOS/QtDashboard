@@ -25,6 +25,26 @@ public:
     void stopAll();
     void requestStatus();
 
+    // Multi-rig (Liaison Pro): synchronous mode->rig resolve over a short-lived
+    // socket (a quick localhost round-trip, like the dashboard's other blocking
+    // waits). Returns the supervisor's "resolve" object, or {} if unavailable.
+    QJsonObject resolveRigSync(const QString &modeId, int timeoutMs = 2000,
+                               const QString &cmdName = "resolve-rig",
+                               const QString &modem = QString());
+
+    // Multi-rig POOL engine (the real concurrent engine): dispatch a mode onto
+    // a rig (fire-and-forget; the supervisor spawns rigctld + chain + releases
+    // on app-close). poolResolveSync uses pool-running state for availability.
+    // modem (BBS/QtTermTCP: vara-hf/vara-fm/1200/9600/300) drives band + chain.
+    QJsonObject poolResolveSync(const QString &mode, int timeoutMs = 2000,
+                                const QString &modem = QString())
+        { return resolveRigSync(mode, timeoutMs, "pool-resolve", modem); }
+    void stopPool(const QString &rigId);
+    void startPool(const QString &mode, const QString &rigId,
+                   const QString &modem = QString());
+    // Running pool state: { rigId: {mode, model, rigctld_port}, ... }
+    QJsonObject poolStatusSync(int timeoutMs = 1500);
+
 signals:
     void statusReceived(const QJsonObject &status);
     void connected();

@@ -54,7 +54,7 @@ QString MenuLoader::systemPath() const
     // Production path. If you need to dev-test outside of an installed system,
     // place a copy of dashboard-menu.json next to the QtDashboard binary —
     // the loader will fall back to it when the system file is missing.
-    const QString prod = "/opt/emcomm-tools/conf/dashboard-menu.json";
+    const QString prod = "/opt/liaisonos/conf/dashboard-menu.json";
     if (QFile::exists(prod)) return prod;
 
     const QString devLocal = QCoreApplication::applicationDirPath()
@@ -212,6 +212,11 @@ QString MenuLoader::stripLabelFor(const QString &modeId, const QString &fallback
                 QString r = pick(it.label, it.labelTouch, it.labelAbbr);
                 return r.isEmpty() ? fallback : r;
             }
+            if (it.type == ItemType::Auto
+                    && (it.id == modeId || it.autoMap.values().contains(modeId))) {
+                QString r = pick(it.label, it.labelTouch, it.labelAbbr);
+                return r.isEmpty() ? fallback : r;
+            }
             if (it.type == ItemType::Multi) {
                 for (const ModeRef &m : it.modes) {
                     if (m.id == modeId) {
@@ -239,6 +244,13 @@ QString MenuLoader::menuLabelFor(const QString &modeId,
         for (const Item &it : g.items) {
             if ((it.type == ItemType::Mode || it.type == ItemType::Param)
                     && it.id == modeId) {
+                return pick(it.label, it.labelTouch);
+            }
+            // Auto items (Mesh25, YAAC): the Recent list stores the RESOLVED
+            // target id (e.g. chat-mesh25), so match the auto map's values too
+            // and show the friendly label — never the raw "chat-*" id.
+            if (it.type == ItemType::Auto
+                    && (it.id == modeId || it.autoMap.values().contains(modeId))) {
                 return pick(it.label, it.labelTouch);
             }
             if (it.type == ItemType::Multi) {
@@ -407,6 +419,9 @@ QString MenuLoader::stripIconFor(const QString &modeId) const
         for (const Item &it : g.items) {
             if ((it.type == ItemType::Mode || it.type == ItemType::Param) && it.id == modeId)
                 return it.stripIcon;
+            if (it.type == ItemType::Auto
+                    && (it.id == modeId || it.autoMap.values().contains(modeId)))
+                return it.stripIcon;
             if (it.type == ItemType::Multi) {
                 for (const ModeRef &m : it.modes) {
                     if (m.id == modeId) return m.stripIcon;
@@ -471,12 +486,14 @@ QList<MenuLoader::Group> MenuLoader::applyOverrides(QList<Group> sys,
             // Drop "mode" or "param" items hidden by id. From the operator's
             // perspective they're all mode-apps the dashboard launches, so we
             // treat them uniformly against the hide_modes set.
-            if ((it.type == ItemType::Mode || it.type == ItemType::Param)
+            if ((it.type == ItemType::Mode || it.type == ItemType::Param
+                    || it.type == ItemType::Auto)
                     && hideModes.contains(it.id))
                 continue;
 
-            // Relabel "mode" / "param" items — desktop label + touch label.
-            if (it.type == ItemType::Mode || it.type == ItemType::Param) {
+            // Relabel "mode" / "param" / "auto" items — desktop label + touch label.
+            if (it.type == ItemType::Mode || it.type == ItemType::Param
+                    || it.type == ItemType::Auto) {
                 if (relabel.contains(it.id))      it.label      = relabel.value(it.id);
                 if (relabelTouch.contains(it.id)) it.labelTouch = relabelTouch.value(it.id);
             }

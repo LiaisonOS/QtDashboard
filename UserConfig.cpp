@@ -55,6 +55,7 @@ void UserConfig::load()
     m_callsign   = m_json.value("callsign").toString();
     m_gridSquare = m_json.value("grid").toString();
     m_language   = m_json.value("language").toString("en");
+    m_theme      = m_json.value("theme").toString();
 
     m_recentModes.clear();
     for (const QJsonValue &v : m_json.value("recent_modes").toArray())
@@ -84,16 +85,6 @@ void UserConfig::writeJson()
         fw.close();
     }
     m_watcher.addPath(m_path);
-
-    // Mirror to the legacy emcomm-tools path so not-yet-migrated tools still see
-    // the config. Remove this once every tool reads the liaisonos path.
-    const QString legacy = QDir::homePath() + "/.config/emcomm-tools/user.json";
-    QDir().mkpath(QFileInfo(legacy).absolutePath());
-    QFile fl(legacy);
-    if (fl.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
-        fl.write(json);
-        fl.close();
-    }
 }
 
 void UserConfig::save()

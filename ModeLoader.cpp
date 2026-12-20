@@ -12,7 +12,7 @@
 
 ModeLoader::ModeLoader(QObject *parent)
     : QObject(parent)
-    , m_modesDir("/opt/emcomm-tools/conf/modes.d")
+    , m_modesDir("/opt/liaisonos/conf/modes.d")
 {
 }
 

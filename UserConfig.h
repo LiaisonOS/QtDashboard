@@ -27,6 +27,7 @@ public:
     QString     callsign()    const { return m_callsign; }
     QString     gridSquare()  const { return m_gridSquare; }
     QString     language()    const { return m_language; }
+    QString     theme()       const { return m_theme; }
     QStringList recentModes() const { return m_recentModes; }
 
     void setTouchMode(bool enabled);
@@ -59,5 +60,6 @@ private:
     QString     m_callsign;
     QString     m_gridSquare;
     QString     m_language    = "en";
+    QString     m_theme;
     QStringList m_recentModes;
 };
