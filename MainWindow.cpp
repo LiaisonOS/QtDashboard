@@ -2267,9 +2267,34 @@ void MainWindow::setActiveRadioFile(const QString &rigId)
 bool MainWindow::tryStartPool(const QString &baseId, const QString &modem)
 {
     const QJsonObject r = m_supervisor->poolResolveSync(baseId, 3000, modem);
-    if (r.isEmpty())                       return false;  // engine down → legacy
+    if (r.isEmpty()) {
+        // No answer from the rig pool. Never start the old single-rig mode on
+        // a guess (it uses the shared /dev/et-cat, which may be the wrong rig).
+        QMessageBox::warning(this, tr("Rig pool not answering"),
+            tr("The supervisor did not answer the rig request.\n\n"
+               "Nothing was started. Try again in a few seconds."));
+        return true;                       // handled (do not start legacy)
+    }
     if (!r.value("poolable").toBool())     return false;  // not a pool mode → legacy
-    if (r.value("pool").toArray().isEmpty()) return false; // no bound rigs → legacy
+
+    // Rigs bound in Radio Config whose USB adapter is not connected right now.
+    QStringList unplugged;
+    for (const QJsonValue &v : r.value("unplugged").toArray()) {
+        const QJsonObject o = v.toObject();
+        unplugged << QString("%1  [%2]").arg(o.value("model").toString(),
+                                             o.value("id").toString());
+    }
+
+    if (r.value("pool").toArray().isEmpty()) {
+        if (unplugged.isEmpty())
+            return false;                  // no rig bound at all → legacy
+        // Rigs ARE bound but none is connected: refuse, never fall back.
+        QMessageBox::warning(this, tr("Rig not connected"),
+            tr("No bound rig is connected:\n%1\n\n"
+               "Connect its USB cable, then start the mode again.")
+                .arg(unplugged.join("\n")));
+        return true;                       // handled (do not start legacy)
+    }
 
     const QJsonArray freeRigs = r.value("free").toArray();
     if (freeRigs.isEmpty()) {              // none free: diagnose, don't fall back
@@ -2301,6 +2326,16 @@ bool MainWindow::tryStartPool(const QString &baseId, const QString &modem)
         const QJsonObject o = freeRigs.first().toObject();
         rigId = o.value("id").toString();
         rigModel = o.value("model").toString();
+        if (!unplugged.isEmpty()) {
+            // A bound rig is missing, so this "only free rig" may not be the
+            // one the operator expects for this mode. Ask; default is No.
+            const QMessageBox::StandardButton ans = QMessageBox::question(
+                this, tr("A bound rig is not connected"),
+                tr("Not connected:\n%1\n\nStart %2 on %3 instead?")
+                    .arg(unplugged.join("\n"), baseId, rigModel),
+                QMessageBox::Yes | QMessageBox::No, QMessageBox::No);
+            if (ans != QMessageBox::Yes) return true;   // declined → handled
+        }
     } else {                               // 2+ free: operator always chooses
         QStringList items, ids, models;
         for (const QJsonValue &v : freeRigs) {
