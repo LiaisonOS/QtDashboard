@@ -1722,6 +1722,10 @@ static QString activeRadioId()
 
 void MainWindow::toggleIfaceEditor()
 {
+    // LiaisonOS 3.0 rig pool: there is no single "active radio" to select any
+    // more. Radios are bound, switched on/off in Radio Config and chosen per
+    // mode by the pool, so this inline selector never opens.
+    return;
     if (!m_ifaceEditor || !m_radioCombo) return;
 
     bool opening = !m_ifaceEditor->isVisible();
@@ -1753,6 +1757,10 @@ void MainWindow::toggleIfaceEditor()
 
 void MainWindow::applyRadio()
 {
+    // Retired with the single-radio model: this wrote the "active radio" link
+    // and RESTARTED the shared rig daemon - which must never happen under a
+    // radio the pool is running. Nothing reaches it; it does nothing if called.
+    return;
     if (!m_radioCombo) return;
 
     QString radioId = m_radioCombo->currentData(Qt::DisplayRole).isNull()
@@ -1942,7 +1950,9 @@ QString MainWindow::resolveAutoMode(const QMap<QString, QString> &map) const
     // the "default" (soundcard/Direwolf). So one button follows the rig the
     // operator selected — no second choice needed.
     QString key = "default";
-    QFile rf("/opt/liaisonos/conf/radios.d/active-radio.json");
+    // The "active radio" file is gone (rig pool): the pool picks the transport
+    // for the radio the operator chooses, so the default entry is always used.
+    QFile rf{QString()};
     if (rf.open(QIODevice::ReadOnly)) {
         QJsonObject o = QJsonDocument::fromJson(rf.readAll()).object();
         rf.close();
@@ -2256,6 +2266,9 @@ void MainWindow::showRecentToast(const QString &msg, int durationMs)
 
 void MainWindow::setActiveRadioFile(const QString &rigId)
 {
+    // Retired: the "active radio" link is no longer written (rig pool).
+    Q_UNUSED(rigId);
+    return;
     // Point active-radio.json at the chosen rig (same mechanism as the radio
     // selector); the supervisor reads it when it starts the mode.
     const QString linkPath = "/opt/liaisonos/conf/radios.d/active-radio.json";
@@ -2286,8 +2299,15 @@ bool MainWindow::tryStartPool(const QString &baseId, const QString &modem)
     }
 
     if (r.value("pool").toArray().isEmpty()) {
-        if (unplugged.isEmpty())
-            return false;                  // no rig bound at all → legacy
+        if (unplugged.isEmpty()) {
+            // No radio is bound, enabled and connected for this mode. The old
+            // single-radio start is closed: say so, start nothing.
+            QMessageBox::warning(this, tr("No radio available"),
+                tr("No radio is available for this mode.\n\n"
+                   "Open Radio Config, bind a radio, switch it on and connect "
+                   "it, then start the mode again."));
+            return true;                   // handled (never the old start)
+        }
         // Rigs ARE bound but none is connected: refuse, never fall back.
         QMessageBox::warning(this, tr("Rig not connected"),
             tr("No bound rig is connected:\n%1\n\n"
@@ -2956,6 +2976,9 @@ void MainWindow::saveOperator()
 // old "symlink exists = green" check could never see.
 void MainWindow::startCatProbe()
 {
+    // Retired: this polled the shared rig daemon on port 4532. Each radio has
+    // its own daemon now; nothing calls this and it does nothing if called.
+    return;
     if (m_catProbe) return;                                     // one in flight
     if (m_catProbeAge.isValid() && m_catProbeAge.elapsed() < 5000) return;
     m_catProbeAge.start();
@@ -3006,7 +3029,7 @@ void MainWindow::refreshInterfaces()
     // Radio config drives CAT logic (rigId == 1 means no rig control).
     // Load it even in Strip mode, where m_radioLabel doesn't exist, so we
     // can still compute CAT N/A vs ✓/✗ correctly for the CAT tile.
-    const QString ACTIVE_RADIO = "/opt/liaisonos/conf/radios.d/active-radio.json";
+    const QString ACTIVE_RADIO;   // no single "active radio" any more (rig pool): nothing is read
     QString radioName = "Not configured";
     int rigId = -1;
     bool radioFileExists = false;
