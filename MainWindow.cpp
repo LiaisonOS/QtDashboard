@@ -1781,7 +1781,7 @@ void MainWindow::applyRadio()
         // this a reboot silently brings back whatever radio was last SAVED
         // (e.g. an HT), and the rig comes up with no CAT/PTT.
         QProcess detect;
-        detect.start(QStringLiteral("/opt/liaisonos/bin/et-persistence/et-persistence-detect"), QStringList());
+        detect.start(QStringLiteral("/opt/liaisonos/bin/li-persistence/li-persistence-detect"), QStringList());
         if (detect.waitForFinished(3000)) {
             const QString store = QString::fromUtf8(detect.readAllStandardOutput()).trimmed();
             if (!store.isEmpty() && QDir(store).exists()) {
@@ -2050,8 +2050,8 @@ void MainWindow::onStatusReceived(const QJsonObject &status)
     if (st != "ok") {
         QString msg = status.value("message").toString();
         if (msg.isEmpty())
-            msg = (m_language == "fr") ? "et-supervisor n'est pas en cours."
-                                       : "et-supervisor is not running.";
+            msg = (m_language == "fr") ? "li-supervisor n'est pas en cours."
+                                       : "li-supervisor is not running.";
         // Don't clear the active mode: statusReceived fires for command
         // responses too, and an error here (e.g. duplicate launch) doesn't
         // mean the running mode stopped.

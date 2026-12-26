@@ -28,7 +28,7 @@ SupervisorClient::SupervisorClient(QObject *parent)
         }
     }
 
-    m_socketPath = QString("/run/user/%1/et-supervisor.sock").arg(uid);
+    m_socketPath = QString("/run/user/%1/li-supervisor.sock").arg(uid);
 
     connect(m_socket, &QLocalSocket::connected,    this, &SupervisorClient::onConnected);
     connect(m_socket, &QLocalSocket::disconnected, this, &SupervisorClient::onDisconnected);
