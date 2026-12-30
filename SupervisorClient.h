@@ -50,6 +50,8 @@ signals:
     void connected();
     void disconnected();
     void error(const QString &msg);
+    void linkChanged(bool up);               // the supervisor stopped answering / answers again
+    void commandDropped(const QString &what); // a start/stop that could NOT be sent (never kept for later)
 
 private slots:
     void onConnected();
@@ -59,7 +61,10 @@ private slots:
 
 private:
     void sendCommand(const QJsonObject &cmd);
+    void sendOneShot(const QJsonObject &cmd);   // on its own connection: never waits behind a start
     void connectToSupervisor();
+    void setLink(bool up);
+    bool                 m_linkKnown = false, m_linkUp = false;
 
     QLocalSocket        *m_socket;
     QString              m_socketPath;

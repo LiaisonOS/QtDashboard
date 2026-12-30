@@ -7,6 +7,8 @@
 #include "SupervisorClient.h"
 #include <QJsonDocument>
 #include <QElapsedTimer>
+#include <QDateTime>
+#include <QTimer>
 #include <QProcessEnvironment>
 #include <QDir>
 #include <unistd.h>
@@ -148,14 +150,60 @@ void SupervisorClient::stopPool(const QString &rigId)
     QJsonObject cmd;
     cmd["cmd"] = "stop-pool";
     cmd["rig"] = rigId;
-    sendCommand(cmd);
+    sendOneShot(cmd);
 }
 
 void SupervisorClient::stopAll()
 {
     QJsonObject cmd;
     cmd["cmd"] = "stop";
-    sendCommand(cmd);
+    sendOneShot(cmd);
+}
+
+void SupervisorClient::sendOneShot(const QJsonObject &cmd)
+{
+    // STOP goes on a connection of its own. The supervisor answers one command
+    // at a time per connection, and a start holds the main one until the mode
+    // is up: a STOP sent there waited up to a minute behind it.
+    QLocalSocket *s = new QLocalSocket(this);
+    QTimer *limit = new QTimer(s);
+    limit->setSingleShot(true);
+    const QString what = cmd.value("cmd").toString();
+    connect(s, &QLocalSocket::connected, s, [s, cmd]() {
+        s->write(QJsonDocument(cmd).toJson(QJsonDocument::Compact) + "\n");
+        s->flush();
+    });
+    connect(s, &QLocalSocket::readyRead, this, [this, s]() {
+        QByteArray buf = s->property("buf").toByteArray() + s->readAll();
+        bool got = false;
+        while (buf.contains('\n')) {
+            const int idx = buf.indexOf('\n');
+            const QByteArray line = buf.left(idx).trimmed();
+            buf = buf.mid(idx + 1);
+            if (line.isEmpty()) continue;
+            const QJsonDocument doc = QJsonDocument::fromJson(line);
+            if (!doc.isNull() && doc.isObject()) { emit statusReceived(doc.object()); got = true; }
+        }
+        s->setProperty("buf", buf);
+        if (got) { s->disconnect(this); s->disconnectFromServer(); s->deleteLater(); }
+    });
+    connect(s, &QLocalSocket::errorOccurred, this, [this, s, what](QLocalSocket::LocalSocketError) {
+        if (s->property("dropped").toBool()) return;
+        s->setProperty("dropped", true);
+        emit commandDropped(what);
+        s->deleteLater();
+    });
+    connect(limit, &QTimer::timeout, s, [s]() { s->abort(); s->deleteLater(); });
+    limit->start(20000);
+    s->connectToServer(m_socketPath);
+}
+
+void SupervisorClient::setLink(bool up)
+{
+    if (m_linkKnown && m_linkUp == up) return;
+    const bool tell = m_linkKnown || !up;      // a normal first connection is not news
+    m_linkKnown = true; m_linkUp = up;
+    if (tell) emit linkChanged(up);
 }
 
 void SupervisorClient::requestStatus()
@@ -168,9 +216,23 @@ void SupervisorClient::requestStatus()
 void SupervisorClient::sendCommand(const QJsonObject &cmd)
 {
     if (m_socket->state() != QLocalSocket::ConnectedState) {
-        m_pending.enqueue(cmd);
-        if (m_socket->state() == QLocalSocket::UnconnectedState)
-            connectToSupervisor();
+        // Not connected. Nothing is kept for later: a command replayed when the
+        // supervisor comes back (an old STOP, minutes after it was pressed)
+        // acted on a mode started since. A status poll is simply not sent; a
+        // start or stop is reported as NOT sent. The only exception is the
+        // moment of connecting (start-up): what is asked then is sent as soon
+        // as the connection is up, if that is within 5 seconds.
+        const QString what = cmd.value("cmd").toString();
+        if (m_socket->state() == QLocalSocket::ConnectingState) {
+            if (what != "status") {
+                QJsonObject held = cmd;
+                held["_asked_ms"] = double(QDateTime::currentMSecsSinceEpoch());
+                m_pending.enqueue(held);
+            }
+            return;
+        }
+        if (what != "status") emit commandDropped(what);
+        connectToSupervisor();
         return;
     }
     QByteArray data = QJsonDocument(cmd).toJson(QJsonDocument::Compact) + "\n";
@@ -181,15 +243,22 @@ void SupervisorClient::sendCommand(const QJsonObject &cmd)
 void SupervisorClient::onConnected()
 {
     emit connected();
-    // Flush any commands queued while we were reconnecting
-    while (!m_pending.isEmpty())
-        sendCommand(m_pending.dequeue());
+    setLink(true);
+    // What was asked while the connection was coming up - only if still fresh.
+    const qint64 now = QDateTime::currentMSecsSinceEpoch();
+    while (!m_pending.isEmpty()) {
+        QJsonObject cmd = m_pending.dequeue();
+        const qint64 asked = qint64(cmd.take("_asked_ms").toDouble());
+        if (now - asked <= 5000) sendCommand(cmd);
+        else emit commandDropped(cmd.value("cmd").toString());
+    }
     requestStatus();
 }
 
 void SupervisorClient::onDisconnected()
 {
     emit disconnected();
+    setLink(false);
 }
 
 void SupervisorClient::onReadyRead()
@@ -214,4 +283,9 @@ void SupervisorClient::onError(QLocalSocket::LocalSocketError err)
 {
     Q_UNUSED(err)
     emit error(m_socket->errorString());
+    if (m_socket->state() != QLocalSocket::ConnectedState) {
+        setLink(false);
+        while (!m_pending.isEmpty())           // the connection did not come up: nothing waits
+            emit commandDropped(m_pending.dequeue().value("cmd").toString());
+    }
 }

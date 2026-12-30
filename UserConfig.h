@@ -47,7 +47,7 @@ private slots:
 private:
     void load();
     void save();
-    void writeJson();
+    void writeJson(const QStringList &keys);   // writes ONLY these keys over what is on disk now
 
     QString m_path;
     QFileSystemWatcher m_watcher;

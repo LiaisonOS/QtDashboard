@@ -10,6 +10,7 @@
 #include <QFileInfo>
 #include <QJsonDocument>
 #include <QJsonArray>
+#include <QSaveFile>
 #include <QDir>
 
 UserConfig::UserConfig(QObject *parent)
@@ -73,25 +74,65 @@ void UserConfig::load()
     }
 }
 
-void UserConfig::writeJson()
+void UserConfig::writeJson(const QStringList &keys)
 {
-    const QByteArray json = QJsonDocument(m_json).toJson(QJsonDocument::Indented);
-
-    // Primary: current liaisonos path (the one we read & watch)
-    m_watcher.removePath(m_path);
-    QFile fw(m_path);
-    if (fw.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
-        fw.write(json);
-        fw.close();
+    // This program changes a few keys (recent modes, touch mode, tracking, the
+    // GPS position). It used to rewrite the WHOLE file from the copy it read
+    // earlier: a callsign or theme another program had saved a moment before
+    // went back to its old value. Now the file is read again first, only our
+    // keys are put into it, and it is written whole or not at all.
+    QJsonObject disk;
+    bool diskOk = false;
+    {
+        QFile f(m_path);
+        if (f.open(QIODevice::ReadOnly)) {
+            const QJsonDocument d = QJsonDocument::fromJson(f.readAll());
+            if (d.isObject()) { disk = d.object(); diskOk = true; }
+        } else if (!QFile::exists(m_path)) {
+            diskOk = true;                       // no file yet: ours is the first
+        }
     }
-    m_watcher.addPath(m_path);
+    if (!diskOk) {
+        // The file is there but cannot be read as settings right now (another
+        // program is writing it, or it is damaged): it is NOT overwritten.
+        qWarning() << "user.json could not be read - this change is not written:" << keys;
+        return;
+    }
+    for (const QString &k : keys) {
+        if (m_json.contains(k)) disk[k] = m_json.value(k);
+        else disk.remove(k);
+    }
+    const bool othersChanged = [&]() {
+        QJsonObject a = disk, b = m_json;
+        return a != b;
+    }();
+    m_watcher.removePath(m_path);
+    QSaveFile fw(m_path);
+    if (fw.open(QIODevice::WriteOnly)) {
+        fw.write(QJsonDocument(disk).toJson(QJsonDocument::Indented));
+        if (!fw.commit()) qWarning() << "user.json could not be written:" << fw.errorString();
+    }
+    if (QFile::exists(m_path)) m_watcher.addPath(m_path);
+    if (othersChanged) {
+        // Another program's change was on disk: take it in, and tell the screen.
+        // (said after the current click has been dealt with: the screen may
+        // rebuild itself on this news, and must not do so under a button
+        // whose own click is still being handled)
+        const bool prevTouch = m_touchMode;
+        load();
+        const bool touchNow = m_touchMode;
+        QTimer::singleShot(0, this, [this, prevTouch, touchNow]() {
+            emit configChanged();
+            if (touchNow != prevTouch) emit touchModeChanged(touchNow);
+        });
+    }
 }
 
 void UserConfig::save()
 {
     m_json["touch_mode"] = m_touchMode;
     m_json["tracking"]   = m_tracking;
-    writeJson();
+    writeJson({"touch_mode", "tracking"});
 }
 
 void UserConfig::setTouchMode(bool enabled)
@@ -150,7 +191,7 @@ void UserConfig::addToRecent(const QString &modeId)
     QJsonArray arr;
     for (const QString &id : m_recentModes) arr.append(id);
     m_json["recent_modes"] = arr;
-    writeJson();
+    writeJson({"recent_modes"});
 }
 
 void UserConfig::updateGpsPosition(const QString &grid, double lat, double lon)
@@ -159,8 +200,10 @@ void UserConfig::updateGpsPosition(const QString &grid, double lat, double lon)
     m_json["grid"]   = grid;
     m_json["lat"]    = lat;
     m_json["lon"]    = lon;
+    m_json["latitude"]  = lat;      // the name the wizard, logger and repeater app read
+    m_json["longitude"] = lon;
     m_lastGrid       = grid;
-    writeJson();
+    writeJson({"grid", "lat", "lon", "latitude", "longitude"});
 }
 
 void UserConfig::onFileChanged(const QString &path)

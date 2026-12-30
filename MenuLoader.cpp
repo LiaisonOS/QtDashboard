@@ -85,6 +85,56 @@ void MenuLoader::reload()
 
 void MenuLoader::doReload()
 {
+    // The config folder is watched so that a NEW overrides file is noticed.
+    // But many other files come and go in that folder (the modem config a
+    // mode start writes there, the settings file when it is saved): each of
+    // them used to rebuild the whole dashboard - the open group closed, the
+    // "Starting on ..." notice vanished, the mode line blinked. The menu is
+    // announced as changed only when one of ITS two files really changed.
+    auto bytesOf = [](const QString &path) {
+        QFile f(path);
+        return f.open(QIODevice::ReadOnly) ? f.readAll() : QByteArray("\x01missing");
+    };
+    const QByteArray sig = bytesOf(systemPath()) + QByteArray(1, '\0') + bytesOf(overridesPath());
+    if (m_loadedOnce && sig == m_lastSig) {
+        rewatchOverrides();
+        return;
+    }
+    m_loadedOnce = true;
+    m_lastSig = sig;
+
+    // A file with a mistake in it must never wipe the menu: the last good
+    // menu stays on screen and the mistake is said (file name and position).
+    auto parseError = [](const QString &path) -> QString {
+        QFile f(path);
+        if (!f.open(QIODevice::ReadOnly)) return QString();          // no file: not a mistake
+        QJsonParseError e;
+        const QJsonDocument d = QJsonDocument::fromJson(f.readAll(), &e);
+        if (e.error != QJsonParseError::NoError)
+            return QStringLiteral("%1: %2 (near character %3)").arg(QFileInfo(path).fileName(), e.errorString()).arg(e.offset);
+        if (!d.isObject()) return QStringLiteral("%1: it does not hold a menu").arg(QFileInfo(path).fileName());
+        return QString();
+    };
+    const QString sysErr = parseError(systemPath());
+    const QString ovErr  = parseError(overridesPath());
+    if (!sysErr.isEmpty() || !ovErr.isEmpty()) {
+        const QString text = QStringLiteral("Menu file not readable - the menu was NOT changed. %1")
+                                 .arg(!sysErr.isEmpty() ? sysErr : ovErr);
+        qWarning() << "MenuLoader:" << text;
+        if (!m_merged.isEmpty()) {             // a good menu is on screen: keep it
+            rewatchOverrides();
+            emit menuError(text);
+            return;
+        }
+        // nothing good yet (first load): show what can be shown, and say it
+        QList<Group> sys0 = sysErr.isEmpty() ? loadFromFile(systemPath()) : QList<Group>();
+        m_merged = applyOverrides(sys0, QJsonObject());
+        rewatchOverrides();
+        emit menuChanged();
+        emit menuError(text);
+        return;
+    }
+
     QList<Group> sys = loadFromFile(systemPath());
     QJsonObject  ov  = loadJsonObject(overridesPath());
     m_merged = applyOverrides(sys, ov);

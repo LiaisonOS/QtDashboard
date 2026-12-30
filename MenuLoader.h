@@ -117,6 +117,7 @@ public:
 
 signals:
     void menuChanged();
+    void menuError(const QString &text);     // a menu file could not be read: the last good menu is kept
 
 private slots:
     void onOverrideFileChanged(const QString &path);
@@ -141,6 +142,8 @@ private:
 
     ModeLoader          *m_modeLoader;
     QList<Group>         m_merged;
+    QByteArray           m_lastSig;               // the two menu files as last loaded
+    bool                 m_loadedOnce    = false;
     QFileSystemWatcher  *m_watcher       = nullptr;
     QTimer              *m_reloadDebounce = nullptr;
 };

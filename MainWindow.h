@@ -12,6 +12,7 @@
 
 #include <QMainWindow>
 #include <QTimer>
+#include <QPointer>
 #include <QElapsedTimer>
 #include <QProcess>
 #include <QLabel>
@@ -170,9 +171,18 @@ private:
     // Replaces the modal error dialog for soft errors (e.g. "mode already
     // running"). Two labels because Desktop and Touch dashboards live in
     // separate widget trees; only one is visible at a time.
-    QLabel       *m_recentToast      = nullptr;
-    QLabel       *m_recentToastTouch = nullptr;
+    // QPointer: a label deleted with its layout reads as null, never as a
+    // stale address (a message after a layout switch wrote to freed memory).
+    QPointer<QLabel> m_recentToast;
+    QPointer<QLabel> m_recentToastTouch;
+    QTimer       *m_toastTimer       = nullptr;   // ONE hide timer: the latest message decides when it goes
     void          showRecentToast(const QString &msg, int durationMs = 3000);
+    void          onSupervisorLink(bool up);      // the supervisor went away / came back: said on screen
+    void          openGpsSync();                  // one GPS tool at a time
+    QMap<QString, qint64> m_startInFlight;        // mode -> when its start was sent (until it is up)
+    QSet<QString> m_poolModes;                    // modes running in the rig pool now
+    qint64        m_gpsLastWordMs    = 0;         // last pulse / position from the GPS tool
+    void          onCommandDropped(const QString &what);
 
     // Returns true if it's OK to start a new mode (nothing currently active).
     // Returns false AND shows the inline Recent toast if a mode is already

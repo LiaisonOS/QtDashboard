@@ -62,6 +62,11 @@ MainWindow::MainWindow(QWidget *parent)
     connect(m_menu, &MenuLoader::menuChanged,
             this, &MainWindow::onMenuChanged,
             Qt::QueuedConnection);
+    connect(m_menu, &MenuLoader::menuError, this, [this](const QString &text) {
+        showRecentToast(text, 60000);
+        QProcess::startDetached("notify-send", {"-u", "critical", "-i", "dialog-warning",
+                                                "LiaisonOS Dashboard", text});
+    }, Qt::QueuedConnection);
 
     connect(m_userConfig, &UserConfig::touchModeChanged,
             this, &MainWindow::onTouchModeChanged);
@@ -77,12 +82,25 @@ MainWindow::MainWindow(QWidget *parent)
     });
     connect(m_userConfig, &UserConfig::configChanged,
             this, &MainWindow::refreshRecentModes);
+    // language change (operator editor, or another program) -> the screen is
+    // redrawn in the new language at once, no restart
+    connect(m_userConfig, &UserConfig::configChanged, this, [this]() {
+        const QString lang = m_userConfig->language();
+        if (lang != m_language) {
+            m_language = lang;
+            rebuildCurrentUI();
+        }
+    });
     // tracking() change → GPS label needs to flip between green/yellow
     connect(m_userConfig, &UserConfig::configChanged,
             this, &MainWindow::refreshInterfaces);
     connect(m_supervisor, &SupervisorClient::statusReceived,
             this, &MainWindow::onStatusReceived,
             Qt::QueuedConnection);
+    connect(m_supervisor, &SupervisorClient::linkChanged,
+            this, &MainWindow::onSupervisorLink, Qt::QueuedConnection);
+    connect(m_supervisor, &SupervisorClient::commandDropped,
+            this, &MainWindow::onCommandDropped, Qt::QueuedConnection);
     connect(m_statusTimer, &QTimer::timeout,
             this, &MainWindow::refreshStatus);
     connect(m_clockTimer, &QTimer::timeout,
@@ -303,6 +321,9 @@ void MainWindow::clearUI()
     // into the next render. The watcher stays — it's owned by `this` and
     // re-attaches to any state file paths on the next makeToggleBtn call.
     m_toggleButtons.clear();
+    m_recentToast      = nullptr;
+    m_recentToastTouch = nullptr;
+    m_callsignCombo    = nullptr;
     m_clockLabel      = nullptr;
     m_gpsLabel        = nullptr;
     m_trackBtn        = nullptr;
@@ -365,10 +386,7 @@ void MainWindow::buildDesktopUI()
 
         QPushButton *syncBtn = new QPushButton("Sync", central);
         syncBtn->setObjectName("utilBtn");
-        connect(syncBtn, &QPushButton::clicked, this, []() {
-            QProcess::execute("xhost", {"+local:root"});
-            QProcess::startDetached("sudo", {"-E", "QtGpsSync"});
-        });
+        connect(syncBtn, &QPushButton::clicked, this, [this]() { openGpsSync(); });
         row->addWidget(syncBtn);
 
         m_trackBtn = new QPushButton("Track", central);
@@ -587,6 +605,24 @@ void MainWindow::buildDesktopUI()
     }
     main->addWidget(makeSep(central));
 
+    // The message line ("Starting on ...", start errors): above the scroll
+    // area, so it is on screen wherever the list is scrolled to.
+    m_recentToast = new QLabel("", central);
+    m_recentToast->setObjectName("recentToast");
+    m_recentToast->setVisible(false);
+    m_recentToast->setAlignment(Qt::AlignCenter);
+    m_recentToast->setWordWrap(true);
+    m_recentToast->setStyleSheet(
+        "background: rgba(185,206,52,0.15);"
+        "color: #b9ce34;"
+        "border: 1px solid rgba(185,206,52,0.4);"
+        "border-radius: 4px;"
+        "padding: 5px 10px;"
+        "font-size: 11px;"
+        "font-weight: 600;"
+        "margin: 4px 6px;");
+    main->addWidget(m_recentToast);
+
     // -----------------------------------------------------------------------
     // MODE SECTIONS — accordion, touch-scrollable
     // -----------------------------------------------------------------------
@@ -791,22 +827,8 @@ void MainWindow::buildDesktopUI()
         recentTitle->setContentsMargins(8, 6, 0, 2);
         sl->addWidget(recentTitle);
 
-        // Inline toast — shown briefly for soft errors (e.g. duplicate launch).
-        m_recentToast = new QLabel("", sc);
-        m_recentToast->setObjectName("recentToast");
-        m_recentToast->setVisible(false);
-        m_recentToast->setAlignment(Qt::AlignCenter);
-        m_recentToast->setWordWrap(true);
-        m_recentToast->setStyleSheet(
-            "background: rgba(185,206,52,0.15);"
-            "color: #b9ce34;"
-            "border: 1px solid rgba(185,206,52,0.4);"
-            "border-radius: 4px;"
-            "padding: 5px 10px;"
-            "font-size: 11px;"
-            "font-weight: 600;"
-            "margin: 4px 6px;");
-        sl->addWidget(m_recentToast);
+        // (the message line is created above the scroll area: here it
+        // scrolled out of view with the list)
 
         QWidget *recentBox = new QWidget(sc);
         m_recentLayout = new QVBoxLayout(recentBox);
@@ -984,10 +1006,7 @@ void MainWindow::buildTouchUI()
     QPushButton *syncBtn = new QPushButton("Sync", topBar);
     syncBtn->setFixedHeight(48);
     syncBtn->setStyleSheet(topBtnSS);
-    connect(syncBtn, &QPushButton::clicked, this, []() {
-        QProcess::execute("xhost", {"+local:root"});
-        QProcess::startDetached("sudo", {"-E", "QtGpsSync"});
-    });
+    connect(syncBtn, &QPushButton::clicked, this, [this]() { openGpsSync(); });
     tb->addWidget(syncBtn);
 
     tb->addSpacing(6);
@@ -1052,6 +1071,24 @@ void MainWindow::buildTouchUI()
 
     modeBar->setVisible(false);
     root->addWidget(modeBar);
+
+    // The message line ("Starting on ...", start errors): under the mode bar,
+    // outside the folding sections, so it shows whichever section is open.
+    m_recentToastTouch = new QLabel("", central);
+    m_recentToastTouch->setObjectName("recentToastTouch");
+    m_recentToastTouch->setVisible(false);
+    m_recentToastTouch->setAlignment(Qt::AlignCenter);
+    m_recentToastTouch->setWordWrap(true);
+    m_recentToastTouch->setStyleSheet(
+        "background: rgba(185,206,52,0.15);"
+        "color: #b9ce34;"
+        "border: 1px solid rgba(185,206,52,0.4);"
+        "border-radius: 4px;"
+        "padding: 8px 12px;"
+        "font-size: 14px;"
+        "font-weight: 600;"
+        "margin: 2px 6px;");
+    root->addWidget(m_recentToastTouch);
 
     // Store modeBar pointer via property for setActiveMode to find
     central->setProperty("touchModeBar", QVariant::fromValue((QWidget*)modeBar));
@@ -1337,22 +1374,8 @@ void MainWindow::buildTouchUI()
         QVBoxLayout *cl = addTouchSection((m_language == "fr" ? "⭐ RÉCENTS" : "⭐ RECENT"), true);
         QWidget *cw = qobject_cast<QWidget*>(cl->parent());
 
-        // Inline toast above the row of recent cards.
-        m_recentToastTouch = new QLabel("", cw);
-        m_recentToastTouch->setObjectName("recentToastTouch");
-        m_recentToastTouch->setVisible(false);
-        m_recentToastTouch->setAlignment(Qt::AlignCenter);
-        m_recentToastTouch->setWordWrap(true);
-        m_recentToastTouch->setStyleSheet(
-            "background: rgba(185,206,52,0.15);"
-            "color: #b9ce34;"
-            "border: 1px solid rgba(185,206,52,0.4);"
-            "border-radius: 4px;"
-            "padding: 8px 12px;"
-            "font-size: 14px;"
-            "font-weight: 600;"
-            "margin: 2px 6px;");
-        cl->addWidget(m_recentToastTouch);
+        // (the message line is created under the mode bar, outside the
+        // sections: inside RECENT it was hidden as soon as another section opened)
 
         QHBoxLayout *row = makeRow(cl, cw);
         m_recentTouchLayout = new QHBoxLayout();
@@ -1416,7 +1439,8 @@ void MainWindow::buildTouchUI()
                 }
                 connect(btn, &QPushButton::clicked, this,
                         [this, pw, lbl, phl, modemBtnSS, ml, itemLabel]() {
-                    bool open = pw->isVisible();
+                    const bool open = pw->isVisible() && pw->property("owner").toString() == itemLabel;   // open FOR THIS item
+                    pw->setProperty("owner", itemLabel);
                     QLayoutItem *qi; while ((qi=phl->takeAt(0))) { if(qi->widget()) qi->widget()->deleteLater(); delete qi; }
                     pw->setVisible(!open);
                     if (!open) {
@@ -1450,7 +1474,8 @@ void MainWindow::buildTouchUI()
                 }
                 connect(btn, &QPushButton::clicked, this,
                         [this, pw, lbl, phl, modemBtnSS, ol, itemLabel, modeId, paramKey]() {
-                    bool open = pw->isVisible();
+                    const bool open = pw->isVisible() && pw->property("owner").toString() == itemLabel;   // open FOR THIS item
+                    pw->setProperty("owner", itemLabel);
                     QLayoutItem *qi; while ((qi=phl->takeAt(0))) { if(qi->widget()) qi->widget()->deleteLater(); delete qi; }
                     pw->setVisible(!open);
                     if (!open) {
@@ -1500,7 +1525,8 @@ void MainWindow::buildTouchUI()
                         ol.append({o.value, MenuLoader::labelFor(o.label, o.labelTouch, true)});
                     connect(btn, &QPushButton::clicked, this,
                             [this, pw, lbl, phl, modemBtnSS, ol, itemLabel, amap]() {
-                        bool open = pw->isVisible();
+                        const bool open = pw->isVisible() && pw->property("owner").toString() == itemLabel;   // open FOR THIS item
+                    pw->setProperty("owner", itemLabel);
                         QLayoutItem *qi; while ((qi=phl->takeAt(0))) { if(qi->widget()) qi->widget()->deleteLater(); delete qi; }
                         pw->setVisible(!open);
                         if (!open) {
@@ -1539,6 +1565,18 @@ void MainWindow::buildTouchUI()
     sl->addStretch();
     scroll->setWidget(sc);
     root->addWidget(scroll, 1);
+
+    // A mode of the old single-rig engine that is running keeps its bar and
+    // STOP across a rebuild (the Desktop and Strip layouts already did this).
+    if (!m_activeMode.isEmpty()) {
+        if (m_activeModeLabel) {
+            m_activeModeLabel->setText(m_activeModeName.isEmpty()
+                ? m_modeLoader->nameForId(m_activeMode, m_language) : m_activeModeName);
+            m_activeModeLabel->setVisible(true);
+        }
+        if (m_stopBtn) m_stopBtn->setVisible(true);
+        modeBar->setVisible(true);
+    }
 
     refreshOperator();
     reThemeInlineStyles();
@@ -1981,8 +2019,8 @@ void MainWindow::onModeButtonClicked(const QString &modeId)
         modem  = modeId.mid(sep + 1);
     }
 
-    m_userConfig->addToRecent(modeId);
-    refreshRecentModes();
+    // (Recent is updated where the start is really sent - a start that is
+    // refused or cancelled no longer moves the mode to the top of Recent.)
 
     // Compose the active-mode display name from menu labels, in the same
     // shape as the Recent buttons so the header and Recent match.
@@ -1997,9 +2035,14 @@ void MainWindow::onModeButtonClicked(const QString &modeId)
         return lbl;
     };
 
-    if (tryStartPool(baseId)) return;   // multi-rig pool engine handled it
+    // The modem / speed choice goes with it: without it a Recent entry such as
+    // "LinBPQ - VARA HF" was started as 1200 baud packet.
+    if (tryStartPool(baseId, modem)) return;   // multi-rig pool engine handled it
 
     if (!resolveAndSelectRig(baseId)) return;
+
+    m_userConfig->addToRecent(modeId);
+    refreshRecentModes();
 
     if (!modem.isEmpty()) {
         QJsonObject params;
@@ -2011,6 +2054,22 @@ void MainWindow::onModeButtonClicked(const QString &modeId)
         setActiveMode(baseId, composeDisplay(baseId, QString()), QString());
     }
     fastPoll();
+}
+
+void MainWindow::openGpsSync()
+{
+    // One GPS tool at a time. A second copy (it runs as root) closing later
+    // told the dashboard "GPS closed" and could stop the GPS service under
+    // the first one.
+    if (QProcess::execute("pgrep", {"-x", "QtGpsSync"}) == 0) {
+        QProcess::startDetached("wmctrl", {"-x", "-a", "QtGpsSync"});   // bring it forward
+        showRecentToast((m_language == "fr")
+            ? QStringLiteral("La synchro GPS est d\u00e9j\u00e0 ouverte.")
+            : QStringLiteral("GPS Sync is already open."), 4000);
+        return;
+    }
+    QProcess::execute("xhost", {"+local:root"});
+    QProcess::startDetached("sudo", {"-E", "QtGpsSync"});
 }
 
 void MainWindow::fastPoll()
@@ -2058,9 +2117,15 @@ void MainWindow::onStatusReceived(const QJsonObject &status)
         // Inline toast above Recent — replaces the modal alert box; the
         // operator gets a brief, glanceable warning instead of a blocking
         // dialog they have to dismiss.
-        showRecentToast(msg);
+        m_startInFlight.clear();           // a start (or stop) was answered with an error: nothing is "starting"
+        showRecentToast(msg, 8000);
         return;
     }
+
+    // The answer to a rig-pool start (it carries "pool" and a "message"): the
+    // start has ended, so no mode is "still starting" any more.
+    if (status.contains("pool") && status.contains("message"))
+        m_startInFlight.clear();
 
     QString mode     = status.value("mode").toString();
     QString modeName = status.value("mode_name").toString();
@@ -2070,6 +2135,16 @@ void MainWindow::onStatusReceived(const QJsonObject &status)
 
     // ---- multi-rig pool: reflect running pool modes as "mode ▸ rig" ----
     const QJsonObject pool = m_supervisor->poolStatusSync(1500);
+    {
+        // What runs in the rig pool, by mode: for the TNC / VARA / Mercury
+        // address line, and to end "still starting" once a mode is up.
+        QSet<QString> now;
+        for (auto it = pool.constBegin(); it != pool.constEnd(); ++it) {
+            const QString m = it.value().toObject().value("mode").toString();
+            if (!m.isEmpty()) { now.insert(m); m_startInFlight.remove(m); }
+        }
+        if (now != m_poolModes) { m_poolModes = now; refreshInterfaces(); }
+    }
     if (!pool.isEmpty() && m_activeModeLabel) {
         QStringList lines;                 // one mode per line, real app name
         for (auto it = pool.constBegin(); it != pool.constEnd(); ++it) {
@@ -2106,14 +2181,32 @@ void MainWindow::onStatusReceived(const QJsonObject &status)
         }
     }
 
+    // A program of the running mode that crashed is announced in EVERY
+    // layout - before any look at the process list, which the Strip does not
+    // have and the Touch layout builds differently.
+    QJsonArray processes = status.value("processes").toArray();
+    {
+        QString crashed;
+        for (const QJsonValue &v : processes) {
+            const QString state = v.toObject().value("state").toString();
+            if (state == "CRASHED" || state == "FAILED") crashed = v.toObject().value("name").toString();
+        }
+        if (!crashed.isEmpty() && crashed != m_lastCrash) {
+            m_lastCrash = crashed;
+            QProcess::startDetached("notify-send", {"-u", "critical", "-i", "dialog-error",
+                                                    "LiaisonOS", "Process crashed: " + crashed});
+        } else if (crashed.isEmpty()) {
+            m_lastCrash.clear();
+        }
+    }
+
     // Update process list
     if (!m_processBox) return;
 
     // Clear old entries
     qDeleteAll(m_processBox->findChildren<QLabel*>(QString(), Qt::FindDirectChildrenOnly));
-    QVBoxLayout *procLayout = qobject_cast<QVBoxLayout*>(m_processBox->layout());
+    QBoxLayout *procLayout = qobject_cast<QBoxLayout*>(m_processBox->layout());   // vertical (Desktop) or horizontal (Touch)
 
-    QJsonArray processes = status.value("processes").toArray();
     bool hasProcs = !processes.isEmpty() && !mode.isEmpty();
     m_processBox->setVisible(hasProcs);
 
@@ -2145,14 +2238,7 @@ void MainWindow::onStatusReceived(const QJsonObject &status)
         procLayout->addWidget(lbl);
     }
 
-    // Crash notification
-    if (!lastCrash.isEmpty() && lastCrash != m_lastCrash) {
-        m_lastCrash = lastCrash;
-        QProcess::startDetached("notify-send", {"-u", "critical", "-i", "dialog-error",
-                                                "LiaisonOS", "Process crashed: " + lastCrash});
-    } else if (lastCrash.isEmpty()) {
-        m_lastCrash.clear();
-    }
+    Q_UNUSED(lastCrash);                   // (announced above, for every layout)
 }
 
 void MainWindow::refreshStatus()
@@ -2250,16 +2336,53 @@ bool MainWindow::canStartNewMode()
 //
 void MainWindow::showRecentToast(const QString &msg, int durationMs)
 {
-    auto show = [msg, durationMs](QLabel *lbl) {
-        if (!lbl) return;
+    QLabel *labels[] = { m_recentToast.data(), m_recentToastTouch.data() };
+    bool shown = false;
+    for (QLabel *lbl : labels) {
+        if (!lbl) continue;
         lbl->setText(msg);
         lbl->setVisible(true);
-        QTimer::singleShot(durationMs, lbl, [lbl]() {
-            if (lbl) lbl->setVisible(false);
+        shown = true;
+    }
+    if (!shown) {
+        // The Strip layout has no message line: the message is still said,
+        // as a desktop notice, never dropped.
+        QProcess::startDetached("notify-send",
+            {"-i", "dialog-warning", "LiaisonOS Dashboard", msg});
+        return;
+    }
+    // ONE timer, restarted by every message: an earlier message's timer can no
+    // longer hide a later one (an error arriving after "Starting on ..." was
+    // wiped by that first notice's 4 seconds).
+    if (!m_toastTimer) {
+        m_toastTimer = new QTimer(this);
+        m_toastTimer->setSingleShot(true);
+        connect(m_toastTimer, &QTimer::timeout, this, [this]() {
+            if (m_recentToast)      m_recentToast->setVisible(false);
+            if (m_recentToastTouch) m_recentToastTouch->setVisible(false);
         });
-    };
-    show(m_recentToast);
-    show(m_recentToastTouch);
+    }
+    m_toastTimer->start(durationMs);
+}
+
+void MainWindow::onSupervisorLink(bool up)
+{
+    if (!up) {
+        showRecentToast((m_language == "fr")
+            ? QStringLiteral("Le superviseur ne r\u00e9pond pas : aucun mode ne peut \u00eatre d\u00e9marr\u00e9 ni arr\u00eat\u00e9 d'ici.")
+            : QStringLiteral("The supervisor is not answering: no mode can be started or stopped from here."),
+            24 * 3600 * 1000);
+    } else {
+        showRecentToast((m_language == "fr") ? QStringLiteral("Le superviseur r\u00e9pond de nouveau.")
+                                             : QStringLiteral("The supervisor is answering again."), 4000);
+    }
+}
+
+void MainWindow::onCommandDropped(const QString &what)
+{
+    showRecentToast((m_language == "fr")
+        ? QStringLiteral("NON envoy\u00e9 (%1) : le superviseur ne r\u00e9pond pas.").arg(what)
+        : QStringLiteral("NOT sent (%1): the supervisor is not answering.").arg(what), 8000);
 }
 
 // ---------------------------------------------------------------------------
@@ -2279,6 +2402,21 @@ void MainWindow::setActiveRadioFile(const QString &rigId)
 
 bool MainWindow::tryStartPool(const QString &baseId, const QString &modem)
 {
+    // A start already sent for this mode and not yet up: a second tap is told
+    // so. (It used to send a second start - which answered "already running"
+    // although the first had started fine, or put a second copy on the other
+    // radio.) A start can take much longer than its 4-second notice.
+    {
+        const qint64 nowMs = QDateTime::currentMSecsSinceEpoch();
+        for (auto it = m_startInFlight.begin(); it != m_startInFlight.end(); )
+            it = (nowMs - it.value() > 90000) ? m_startInFlight.erase(it) : it + 1;
+        if (m_startInFlight.contains(baseId)) {
+            showRecentToast((m_language == "fr")
+                ? QStringLiteral("%1 est encore en d\u00e9marrage - patientez.").arg(baseId)
+                : QStringLiteral("%1 is still starting - please wait.").arg(baseId), 4000);
+            return true;
+        }
+    }
     const QJsonObject r = m_supervisor->poolResolveSync(baseId, 3000, modem);
     if (r.isEmpty()) {
         // No answer from the rig pool. Never start the old single-rig mode on
@@ -2327,6 +2465,10 @@ bool MainWindow::tryStartPool(const QString &baseId, const QString &modem)
             msg = bl.isEmpty()
                 ? tr("No bound rig is available for this mode.")
                 : tr("No bound rig can run this mode (needs %1).").arg(bl.join("/"));
+            // The radio for this mode may simply be unplugged: say which.
+            if (!unplugged.isEmpty())
+                msg += tr("\n\nNot connected:\n%1\n\nConnect its USB cable, then start the mode again.")
+                           .arg(unplugged.join("\n"));
         } else {
             QStringList busy;
             for (const QJsonValue &v : r.value("busy").toArray()) {
@@ -2366,8 +2508,11 @@ bool MainWindow::tryStartPool(const QString &baseId, const QString &modem)
             models << o.value("model").toString();
         }
         bool ok = false;
+        QString prompt = tr("Start %1 on which rig?").arg(baseId);
+        if (!unplugged.isEmpty())
+            prompt += tr("\n\nNot connected (not offered):\n%1").arg(unplugged.join("\n"));
         const QString pick = QInputDialog::getItem(
-            this, tr("Choose rig"), tr("Start %1 on which rig?").arg(baseId),
+            this, tr("Choose rig"), prompt,
             items, 0, false, &ok);
         const int i = (ok ? items.indexOf(pick) : -1);
         if (i < 0) return true;            // cancelled → handled
@@ -2376,7 +2521,11 @@ bool MainWindow::tryStartPool(const QString &baseId, const QString &modem)
     }
 
     m_supervisor->startPool(baseId, rigId, modem);
+    m_startInFlight.insert(baseId, QDateTime::currentMSecsSinceEpoch());
     showRecentToast(tr("Starting on %1").arg(rigModel), 4000);
+    // The start was sent: now it belongs in Recent (with its modem choice).
+    m_userConfig->addToRecent(modem.isEmpty() ? baseId : baseId + ":" + modem);
+    refreshRecentModes();
     return true;
 }
 
@@ -2413,33 +2562,12 @@ bool MainWindow::resolveAndSelectRig(const QString &baseId)
         return false;
     }
 
-    QString rigId, rigModel;
-    if (freeRigs.size() == 1) {
-        const QJsonObject o = freeRigs.first().toObject();
-        rigId = o.value("id").toString();
-        rigModel = o.value("model").toString();
-    } else {                              // needs_pick: operator always chooses
-        QStringList items, ids, models;
-        for (const QJsonValue &v : freeRigs) {
-            const QJsonObject o = v.toObject();
-            items  << QString("%1  [%2]").arg(o.value("model").toString(),
-                                              o.value("id").toString());
-            ids    << o.value("id").toString();
-            models << o.value("model").toString();
-        }
-        bool ok = false;
-        const QString pick = QInputDialog::getItem(
-            this, tr("Choose rig"), tr("Start %1 on which rig?").arg(baseId),
-            items, 0, false, &ok);
-        const int i = (ok ? items.indexOf(pick) : -1);
-        if (i < 0) return false;          // cancelled
-        rigId = ids.at(i);
-        rigModel = models.at(i);
-    }
-
-    setActiveRadioFile(rigId);
-    m_activeRigModel = rigModel;
-    m_rigAutoSelected = true;     // resolver-picked → free it again on stop
+    // A mode outside the rig pool runs on the shared radio device: the
+    // supervisor takes no rig for it. Asking "which rig?" and then showing the
+    // chosen rig beside the mode name promised something that is not done -
+    // so no question is asked and no rig is shown for such a mode.
+    m_activeRigModel.clear();
+    m_rigAutoSelected = false;
     return true;
 }
 
@@ -2565,6 +2693,7 @@ void MainWindow::onGpsNotify()
                 double  lat  = obj.value("lat").toDouble();
                 double  lon  = obj.value("lon").toDouble();
                 m_gpsActive = true;
+                m_gpsLastWordMs = QDateTime::currentMSecsSinceEpoch();
                 m_userConfig->updateGpsPosition(grid, lat, lon);
                 if (m_gridLabel) {
                     m_gridLabel->setText(grid);
@@ -2584,6 +2713,7 @@ void MainWindow::onGpsNotify()
         // The JSON-with-grid path above only fires on the one-shot Sync flow.
         QString msg = QString::fromUtf8(data).trimmed();
         if (msg == "gps:start" || msg == "gps:running") {
+            m_gpsLastWordMs = QDateTime::currentMSecsSinceEpoch();
             if (!m_gpsActive) {
                 m_gpsActive = true;
                 refreshInterfaces();   // → GREEN
@@ -2806,8 +2936,18 @@ void MainWindow::toggleOperatorEditor()
             f.close();
             m_editName->setText(obj.value("name").toString());
             // Precise coordinates (optional). Blank if not set.
-            m_editLat->setText(obj.contains("lat") ? QString::number(obj.value("lat").toDouble(), 'f', 5) : QString());
-            m_editLon->setText(obj.contains("lon") ? QString::number(obj.value("lon").toDouble(), 'f', 5) : QString());
+            // The first-boot wizard, the logger and the repeater app call the
+            // position latitude / longitude; this dashboard and the supervisor
+            // call it lat / lon. Either pair is read; both are written.
+            auto coord = [&obj](const char *a, const char *b) {
+                const QJsonValue v = obj.contains(QLatin1String(a)) ? obj.value(QLatin1String(a)) : obj.value(QLatin1String(b));
+                bool ok = false;
+                const double d = v.isString() ? v.toString().trimmed().replace(',', '.').toDouble(&ok) : (ok = v.isDouble(), v.toDouble());
+                return ok ? QString::number(d, 'f', 5) : QString();
+            };
+            m_editLat->setText(coord("lat", "latitude"));
+            m_editLon->setText(coord("lon", "longitude"));
+            m_editLat->setStyleSheet(QString()); m_editLon->setStyleSheet(QString());
             // Don't pre-fill password — security
         }
         int langIdx = m_editLang->findData(m_userConfig->language());
@@ -2941,19 +3081,30 @@ void MainWindow::saveOperator()
     // Precise coordinates (optional). Blank fields clear them so apps fall back
     // to the grid; valid numbers in range are stored for apps that want a
     // precise fixed-station position (e.g. QtChattervox beacons/map).
-    const QString latTxt = m_editLat->text().trimmed();
-    const QString lonTxt = m_editLon->text().trimmed();
+    // A comma is accepted as the decimal mark (45,5017).
+    const QString latTxt = m_editLat->text().trimmed().replace(',', '.');
+    const QString lonTxt = m_editLon->text().trimmed().replace(',', '.');
     bool latOk = false, lonOk = false;
     const double lat = latTxt.toDouble(&latOk);
     const double lon = lonTxt.toDouble(&lonOk);
     if (latTxt.isEmpty() && lonTxt.isEmpty()) {
-        obj.remove("lat");
-        obj.remove("lon");
+        for (const char *k : {"lat", "lon", "latitude", "longitude"}) obj.remove(QLatin1String(k));
     } else if (latOk && lonOk && lat >= -90.0 && lat <= 90.0 && lon >= -180.0 && lon <= 180.0) {
-        obj["lat"] = lat;
-        obj["lon"] = lon;
+        obj["lat"] = lat;       obj["lon"] = lon;
+        obj["latitude"] = lat;  obj["longitude"] = lon;    // the name the wizard, logger and repeater app read
+    } else {
+        // Only one of the two, not a number, or out of range: said on the
+        // fields, the editor stays open, and NOTHING is saved.
+        const QString bad = "background:#3a1a1a; color:#f87171; border:1px solid #f87171; border-radius:3px; padding:4px;";
+        const bool latBad = latTxt.isEmpty() || !latOk || lat < -90.0 || lat > 90.0;
+        const bool lonBad = lonTxt.isEmpty() || !lonOk || lon < -180.0 || lon > 180.0;
+        m_editLat->setStyleSheet(latBad ? bad : QString());
+        m_editLon->setStyleSheet(lonBad ? bad : QString());
+        showRecentToast((m_language == "fr")
+            ? QStringLiteral("Position non enregistr\u00e9e : latitude -90 \u00e0 90 et longitude -180 \u00e0 180, les deux ou aucune.")
+            : QStringLiteral("Position not saved: latitude -90 to 90 and longitude -180 to 180, both or neither."), 8000);
+        return;
     }
-    // (invalid partial input is ignored — keeps whatever was there)
 
     if (f.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
         f.write(QJsonDocument(obj).toJson(QJsonDocument::Indented));
@@ -3012,6 +3163,12 @@ void MainWindow::refreshInterfaces()
         //   red    — no GPS source (/dev/et-gps missing)
         //   yellow — GPS source exists but no fix yet (waiting / stale)
         //   green  — GPS source exists AND receiving fixes (m_gpsActive)
+        // A fix is "active" only while the GPS tool keeps saying so (it pulses
+        // every 15 s). No word for 45 s - the tool was killed or crashed - and
+        // the mark goes back to yellow instead of staying green for ever.
+        if (m_gpsActive && m_gpsLastWordMs > 0
+                && QDateTime::currentMSecsSinceEpoch() - m_gpsLastWordMs > 45000)
+            m_gpsActive = false;
         QString color, mark;
         if (!gpsOk) {
             color = "#cc0000"; mark = "✗";
@@ -3022,8 +3179,9 @@ void MainWindow::refreshInterfaces()
         }
         m_gpsLabel->setText("GPS: " + mark);
         m_gpsLabel->setStyleSheet("color: " + color + ";");
+        // Track can always be switched OFF, GPS plugged in or not.
         if (m_trackBtn)
-            m_trackBtn->setEnabled(gpsOk);
+            m_trackBtn->setEnabled(gpsOk || m_trackBtn->isChecked());
     }
 
     // Radio config drives CAT logic (rigId == 1 means no rig control).
@@ -3072,9 +3230,13 @@ void MainWindow::refreshInterfaces()
 
     // TNC / VARA / Mercury IP:PORT label — shown only for relevant active modes
     if (m_tncLabel) {
-        bool isTnc     = (m_activeMode == "direwolf-tnc");
-        bool isVara    = (m_activeMode == "vara-hf" || m_activeMode == "vara-fm");
-        bool isMercury = (m_activeMode == "mercury" || m_activeMode == "winlink-mercury");
+        // These are rig-pool modes: they never set m_activeMode. What runs is
+        // read from the pool status (m_poolModes).
+        auto runs = [this](const char *m) { return m_activeMode == QLatin1String(m) || m_poolModes.contains(QLatin1String(m)); };
+        bool isTnc     = runs("direwolf-tnc");
+        bool isVaraFm  = runs("vara-fm");
+        bool isVara    = runs("vara-hf") || isVaraFm;
+        bool isMercury = runs("mercury") || runs("winlink-mercury");
         if (isTnc || isVara || isMercury) {
             QString ip = "?";
             QProcess p;
@@ -3085,18 +3247,23 @@ void MainWindow::refreshInterfaces()
                 ip = out.split(' ').first();
 
             if (isTnc) {
+                // The TNC takes the first free packet port pair: 8001, or the
+                // next one when another radio holds it.
                 QString port = "8001";
-                QProcess chk;
-                chk.start("ss", {"-tln", QString("sport = :%1").arg(port)});
-                chk.waitForFinished(2000);
-                bool up = chk.readAllStandardOutput().contains(port.toUtf8());
+                bool up = false;
+                for (const char *cand : {"8001", "8201", "8211", "8221", "8231", "8241"}) {
+                    QProcess chk;
+                    chk.start("ss", {"-H", "-tln", QString("sport = :%1").arg(cand)});
+                    chk.waitForFinished(2000);
+                    if (!chk.readAllStandardOutput().trimmed().isEmpty()) { port = cand; up = true; if (QLatin1String(cand) != QLatin1String("8001")) break; }
+                }
                 m_tncLabel->setText(QString("TNC: %1 %2:%3").arg(up ? "✓" : "✗").arg(ip).arg(port));
                 m_tncLabel->setStyleSheet(themed(up ? "color: #b9ce34;" : "color: #cc0000;"));
             } else if (isMercury) {
                 m_tncLabel->setText(QString("Mercury: %1:8300").arg(ip));
                 m_tncLabel->setStyleSheet(themed("color: #b9ce34;"));
             } else {
-                m_tncLabel->setText(QString("VARA: %1:8300").arg(ip));
+                m_tncLabel->setText(QString("VARA: %1:%2").arg(ip, isVaraFm && !runs("vara-hf") ? "8400" : "8300"));
                 m_tncLabel->setStyleSheet(themed("color: #b9ce34;"));
             }
             m_tncLabel->setVisible(true);
