@@ -33,6 +33,7 @@ public:
     void setTouchMode(bool enabled);
     void setTracking(bool enabled);
     void addToRecent(const QString &modeId);
+    void clearRecent();
     void updateGpsPosition(const QString &grid, double lat, double lon);
 
 signals:

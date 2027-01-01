@@ -30,6 +30,11 @@
 #include <QDebug>
 #include <QFileInfo>
 #include <QMessageBox>
+#include <QPainter>
+#include <QPixmap>
+#include <QIcon>
+
+static QIcon crossIcon(int side, const QColor &color, qreal pen, qreal dpr);
 #include <QInputDialog>
 #include <QFont>
 #include <QRegularExpression>
@@ -566,7 +571,8 @@ void MainWindow::buildDesktopUI()
 
         main->addWidget(m_ifaceEditor);
     }
-    main->addWidget(makeSep(central));
+    m_sepIface = makeSep(central);
+    main->addWidget(m_sepIface);
 
     // -----------------------------------------------------------------------
     // TOP 4 — Active mode label + STOP (both hidden when no mode running)
@@ -603,7 +609,13 @@ void MainWindow::buildDesktopUI()
         procLayout->setSpacing(1);
         main->addWidget(m_processBox);
     }
-    main->addWidget(makeSep(central));
+    m_sepActive = makeSep(central);
+    main->addWidget(m_sepActive);
+    // A section that is hidden takes its line with it (see syncSeparators).
+    if (m_ifaceSection) m_ifaceSection->installEventFilter(this);
+    m_activeModeLabel->installEventFilter(this);
+    m_processBox->installEventFilter(this);
+    syncSeparators();
 
     // The message line ("Starting on ...", start errors): above the scroll
     // area, so it is on screen wherever the list is scrolled to.
@@ -825,7 +837,28 @@ void MainWindow::buildDesktopUI()
         QLabel *recentTitle = new QLabel((m_language == "fr" ? "⭐ RÉCENTS" : "⭐ RECENT"), sc);
         recentTitle->setObjectName("sectionTitle");
         recentTitle->setContentsMargins(8, 6, 0, 2);
-        sl->addWidget(recentTitle);
+        // Title line: "RECENT" on the left, a small [x] on the right that
+        // empties the list (after a confirmation).
+        QHBoxLayout *recentHead = new QHBoxLayout();
+        recentHead->setContentsMargins(0, 0, 8, 0);
+        recentHead->setSpacing(0);
+        recentHead->addWidget(recentTitle, 1);
+        m_recentClear = new QPushButton(sc);
+        m_recentClear->setIcon(crossIcon(10, QColor("#bbbbbb"), 1.6, devicePixelRatioF()));
+        m_recentClear->setIconSize(QSize(10, 10));
+        m_recentClear->setFixedSize(24, 22);
+        m_recentClear->setCursor(Qt::PointingHandCursor);
+        m_recentClear->setFocusPolicy(Qt::NoFocus);
+        m_recentClear->setToolTip(m_language == "fr" ? QStringLiteral("Vider la liste des r\u00e9cents")
+                                                      : QStringLiteral("Clear the Recent list"));
+        m_recentClear->setStyleSheet(
+            "QPushButton { background: transparent; color: #888888; border: 1px solid #555555;"
+            "  border-radius: 4px; padding: 0; margin: 0; text-align: center; }"
+            "QPushButton:hover { background: #3d3d3d; border-color: #aaaaaa; }"
+            "QPushButton:pressed { background: #333333; }");
+        connect(m_recentClear, &QPushButton::clicked, this, &MainWindow::clearRecentModes);
+        recentHead->addWidget(m_recentClear, 0, Qt::AlignBottom);
+        sl->addLayout(recentHead);
 
         // (the message line is created above the scroll area: here it
         // scrolled out of view with the list)
@@ -1381,6 +1414,19 @@ void MainWindow::buildTouchUI()
         m_recentTouchLayout = new QHBoxLayout();
         m_recentTouchLayout->setSpacing(8);
         row->addLayout(m_recentTouchLayout, 1);
+        // [x] at the right end of the row: empties the list (after a confirmation).
+        m_recentClearTouch = new QPushButton(cw);
+        m_recentClearTouch->setIcon(crossIcon(22, QColor("#cccccc"), 2.6, devicePixelRatioF()));
+        m_recentClearTouch->setIconSize(QSize(22, 22));
+        m_recentClearTouch->setFixedWidth(56);
+        m_recentClearTouch->setMinimumHeight(80);
+        m_recentClearTouch->setFocusPolicy(Qt::NoFocus);
+        m_recentClearTouch->setStyleSheet(
+            "QPushButton { background-color: #2a2a2a; color: #aaaaaa; border: 1px solid #555555;"
+            "  border-radius: 8px; padding: 0; margin: 0; text-align: center; }"
+            "QPushButton:pressed { background-color: #444444; }");
+        connect(m_recentClearTouch, &QPushButton::clicked, this, &MainWindow::clearRecentModes);
+        row->addWidget(m_recentClearTouch);
         refreshRecentModes();
     }
 
@@ -1941,6 +1987,10 @@ void MainWindow::applyRadio()
 
 bool MainWindow::eventFilter(QObject *obj, QEvent *event)
 {
+    if ((event->type() == QEvent::ShowToParent || event->type() == QEvent::HideToParent)
+        && (obj == m_ifaceSection || obj == m_activeModeLabel || obj == m_processBox)) {
+        QTimer::singleShot(0, this, &MainWindow::syncSeparators);
+    }
     if (event->type() == QEvent::MouseButtonPress) {
         QWidget *w = qobject_cast<QWidget*>(obj);
         if (w) {
@@ -2755,12 +2805,78 @@ void MainWindow::refreshOperator()
 }
 
 // ---------------------------------------------------------------------------
+// A drawn X (two lines), not a font character: a character comes from
+// whatever font has it, blurred and off-centre. Sharp at any screen scale.
+// ---------------------------------------------------------------------------
+static QIcon crossIcon(int side, const QColor &color, qreal pen, qreal dpr)
+{
+    QPixmap pm(qRound(side * dpr), qRound(side * dpr));
+    pm.setDevicePixelRatio(dpr);
+    pm.fill(Qt::transparent);
+    QPainter g(&pm);
+    g.setRenderHint(QPainter::Antialiasing, true);
+    g.setPen(QPen(color, pen, Qt::SolidLine, Qt::RoundCap));
+    const qreal m = pen / 2.0 + 0.5;
+    g.drawLine(QPointF(m, m), QPointF(side - m, side - m));
+    g.drawLine(QPointF(side - m, m), QPointF(m, side - m));
+    g.end();
+    return QIcon(pm);
+}
+
+// ---------------------------------------------------------------------------
+// Desktop view: the line under INTERFACES shows only while that card shows,
+// the line under the running mode only while a mode (or its process list)
+// shows. Idle with no interface to report = one line above RECENT, not three.
+// ---------------------------------------------------------------------------
+void MainWindow::syncSeparators()
+{
+    if (m_sepIface)
+        m_sepIface->setVisible(m_ifaceSection && !m_ifaceSection->isHidden());
+    if (m_sepActive)
+        m_sepActive->setVisible((m_activeModeLabel && !m_activeModeLabel->isHidden())
+                                || (m_processBox && !m_processBox->isHidden()));
+}
+
+// ---------------------------------------------------------------------------
+// Clear the Recent list — the [x] beside RECENT. Asks first; "Cancel" is the
+// default. Only the list of shortcuts is emptied: a running mode is not touched.
+// ---------------------------------------------------------------------------
+void MainWindow::clearRecentModes()
+{
+    const int n = m_userConfig->recentModes().size();
+    if (n == 0) return;
+    const bool fr = (m_language == "fr");
+    QMessageBox box(this);
+    box.setIcon(QMessageBox::Question);
+    box.setWindowTitle(fr ? QStringLiteral("Vider les r\u00e9cents") : QStringLiteral("Clear Recent"));
+    box.setText(fr ? QStringLiteral("Vider la liste des modes r\u00e9cents (%1) ?").arg(n)
+                   : QStringLiteral("Clear the list of recent modes (%1)?").arg(n));
+    box.setInformativeText(fr
+        ? QStringLiteral("Seuls les raccourcis sont retir\u00e9s. Un mode en marche continue.")
+        : QStringLiteral("Only the shortcuts are removed. A running mode keeps running."));
+    QPushButton *yes = box.addButton(fr ? QStringLiteral("Vider") : QStringLiteral("Clear"),
+                                     QMessageBox::AcceptRole);
+    QPushButton *no  = box.addButton(fr ? QStringLiteral("Annuler") : QStringLiteral("Cancel"),
+                                     QMessageBox::RejectRole);
+    box.setDefaultButton(no);
+    box.setEscapeButton(no);
+    box.exec();
+    if (box.clickedButton() != yes) return;
+    m_userConfig->clearRecent();
+    refreshRecentModes();
+}
+
+// ---------------------------------------------------------------------------
 // Recent modes refresh — called after every mode launch and on configChanged
 // ---------------------------------------------------------------------------
 
 void MainWindow::refreshRecentModes()
 {
     QStringList recents = m_userConfig->recentModes();
+
+    // Nothing to clear: no [x].
+    if (m_recentClear)      m_recentClear->setVisible(!recents.isEmpty());
+    if (m_recentClearTouch) m_recentClearTouch->setVisible(!recents.isEmpty());
 
     // Desktop
     if (m_recentLayout) {

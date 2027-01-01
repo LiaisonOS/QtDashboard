@@ -194,6 +194,13 @@ void UserConfig::addToRecent(const QString &modeId)
     writeJson({"recent_modes"});
 }
 
+void UserConfig::clearRecent()
+{
+    m_recentModes.clear();
+    m_json["recent_modes"] = QJsonArray();
+    writeJson({"recent_modes"});
+}
+
 void UserConfig::updateGpsPosition(const QString &grid, double lat, double lon)
 {
     m_gridSquare     = grid;

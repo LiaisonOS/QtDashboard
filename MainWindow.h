@@ -58,6 +58,8 @@ private slots:
     void buildCallsignRow(QVBoxLayout *lay, bool touch);
     void loadCallsignsIntoCombo();
     void refreshRecentModes();
+    void clearRecentModes();
+    void syncSeparators();
     void fastPoll();
     void toggleOperatorEditor();
     void saveOperator();
@@ -142,6 +144,9 @@ private:
     // Recent modes section — refreshed on every mode launch
     QVBoxLayout  *m_recentLayout      = nullptr;  // desktop
     QHBoxLayout  *m_recentTouchLayout = nullptr;  // touch
+    // The [x] that empties the Recent list (shown only when there is something to clear)
+    QPointer<QPushButton> m_recentClear;       // desktop, on the title line
+    QPointer<QPushButton> m_recentClearTouch;  // touch, right end of the row
     QVBoxLayout  *m_recentStripLayout = nullptr;  // strip
 
     // Operator inline editor
@@ -174,6 +179,10 @@ private:
     // QPointer: a label deleted with its layout reads as null, never as a
     // stale address (a message after a layout switch wrote to freed memory).
     QPointer<QLabel> m_recentToast;
+    // Desktop: the line under INTERFACES and the line under the running mode.
+    // Each shows only with its section (no stack of lines when both are hidden).
+    QPointer<QFrame> m_sepIface;
+    QPointer<QFrame> m_sepActive;
     QPointer<QLabel> m_recentToastTouch;
     QTimer       *m_toastTimer       = nullptr;   // ONE hide timer: the latest message decides when it goes
     void          showRecentToast(const QString &msg, int durationMs = 3000);
